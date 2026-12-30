@@ -154,7 +154,6 @@ public:
     // `open`: what the app was started to show ("chat:<room>": a notification of its own was clicked while it wasn't running).
     void start(const std::string& open) {
         XApplication::setTitle(tr("Chat"));
-        XApplication::setOnShown([this](bool shown) { in_view_ = shown; });
         XApplication::setOnOpen([this](const std::string& what) { openFrom(what); });
         openFrom(open);
         if (kept_) begin();
@@ -181,7 +180,6 @@ private:
     // The open room's pictures, by their address: fetched and made into pixels once.
     struct Picture { bool ready = false, failed = false; std::shared_ptr<const std::vector<uint8_t>> rgba; uint32_t w = 0, h = 0; };
     std::map<std::string, Picture> pictures_;
-    bool in_view_ = true;                               // the window isn't hidden behind another tab of its group
     std::string to_open_;                               // a room asked for before the rooms are known
     int to_bottom_ = 0;                                  // frames until the last message is brought into view
     std::string drawn_room_;
@@ -319,12 +317,12 @@ private:
         to_open_ = what.substr(5);
         if (shown_.rooms && shown_.rooms->rooms.count(to_open_) && rooms_col_) { open_ = to_open_; to_open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); }
     }
-    // Others' messages that came just now, but those of the room that's open in front of the person. Many at once are told of as one.
+    // Others' messages that came just now, but those of the room that's open while the person is at this window. Many at once are told of as one.
     void notify(const chat::Shown& shown) {
         auto* bus = XApplication::getBus();
         if (!bus || !shown.rooms) return;
         std::vector<const std::pair<std::string, chat::matrix::Message>*> tell;
-        for (const auto& f : shown.fresh) if (!(in_view_ && f.first == open_) && shown.rooms->rooms.count(f.first)) tell.push_back(&f);
+        for (const auto& f : shown.fresh) if (!(XApplication::inFront() && f.first == open_) && shown.rooms->rooms.count(f.first)) tell.push_back(&f);
         if (tell.empty()) return;
         const bool many = tell.size() > 3;
         for (size_t i = 0; i < (many ? 1 : tell.size()); ++i) {
