@@ -6,11 +6,19 @@
 
 #include <xkit/application.h>
 #include <xkit/clock_text.h>
+#include <xkit/file_dialog.h>
+#include <xkit/media_file.h>
 #include <xkit/theme.h>
 #include <xkit/toast.h>
 #include <xkit/translator.h>
 #include <xkit/widget.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <iostream>
 #include <cstdlib>
 #include <ctime>
 
@@ -75,6 +83,56 @@ std::string clock(int64_t when_ms) {
     return clockText(tm.tm_hour * 60 + tm.tm_min, XApplication::hour12());
 }
 
+constexpr size_t kMostFile = 25u << 20;            // what's sent; what servers commonly accept is more
+constexpr float kPictureW = 320.0f, kPictureH = 240.0f;    // a picture among the messages, at most
+
+// "1.2 MB"
+std::string sizeText(int64_t bytes) {
+    char b[32];
+    if (bytes < 1024) std::snprintf(b, sizeof b, "%lld B", static_cast<long long>(bytes));
+    else if (bytes < 1024 * 1024) std::snprintf(b, sizeof b, "%.0f KB", static_cast<double>(bytes) / 1024.0);
+    else std::snprintf(b, sizeof b, "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    return b;
+}
+// A name somebody else gave a file, as one to offer for saving: no folders in it, nothing hidden, not endless.
+std::string safeName(std::string name) {
+    for (char& c : name) if (c == '/' || c == '\\' || static_cast<unsigned char>(c) < 0x20) c = '_';
+    while (!name.empty() && name.front() == '.') name.erase(0, 1);
+    if (name.size() > 120) name.erase(0, name.size() - 120);
+    return name.empty() ? "file" : name;
+}
+bool readAll(int fd, std::string& out, size_t most) {
+    char buf[65536];
+    while (true) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return false;
+        if (n == 0) return true;
+        if (out.size() + static_cast<size_t>(n) > most) return false;
+        out.append(buf, static_cast<size_t>(n));
+    }
+}
+bool writeAll(int fd, const std::string& data) {
+    for (size_t done = 0; done < data.size();) {
+        const ssize_t n = ::write(fd, data.data() + done, data.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+// A picture's bytes, as pixels no larger than `most` a side. (The decoder reads a file: the bytes are put in one that's only in memory.)
+bool pixelsOf(const std::string& bytes, const std::string& name, uint32_t most, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
+    const int fd = ::shm_open(SHM_ANON, O_RDWR, 0600);
+    if (fd < 0) return false;
+    std::string error;
+    const bool ok = ::ftruncate(fd, static_cast<off_t>(bytes.size())) == 0 && ::pwrite(fd, bytes.data(), bytes.size(), 0) == static_cast<ssize_t>(bytes.size()) &&
+                    decodeImageFd(fd, name, rgba, w, h, error, most) && w > 0 && h > 0;
+    ::close(fd);
+    if (!ok) std::cerr << "[Chat] a picture couldn't be read (" << bytes.size() << " bytes): " << error << "\n";
+    return ok;
+}
+
 class App {
 public:
     std::shared_ptr<Widget> build() {
@@ -109,6 +167,9 @@ private:
     std::shared_ptr<TextWidget> status_;
     std::shared_ptr<TextInputWidget> write_;
     std::shared_ptr<Widget> last_row_;
+    // The open room's pictures, by their address: fetched and made into pixels once.
+    struct Picture { bool ready = false, failed = false; std::shared_ptr<const std::vector<uint8_t>> rgba; uint32_t w = 0, h = 0; };
+    std::map<std::string, Picture> pictures_;
     int to_bottom_ = 0;                                  // frames until the last message is brought into view
     std::string drawn_room_;
 
@@ -323,7 +384,8 @@ private:
             right_->setGap(space::m);
             right_->addChild(head);
             right_->addChild(messages_);
-            if (!r->encrypted) right_->addChild(row({write_, button(tr("Send"), ThemeRole::AccentFill, [this] { sendWritten(); })}));
+            if (!r->encrypted) right_->addChild(row({button(tr("Attach…"), ThemeRole::SurfaceRaised, [this] { attach(); }), write_, button(tr("Send"), ThemeRole::AccentFill, [this] { sendWritten(); })}));
+            pictures_.clear();
             drawn_room_ = r->id;
         }
         messages_col_->clearChildren();
@@ -343,7 +405,8 @@ private:
                 Widgets top{who, label(clock(m.when_ms), TextRole::Caption, ThemeRole::TextSecondary)};
                 if (m.failed) top.push_back(label(tr("Not sent"), TextRole::Caption, ThemeRole::Danger));
                 else if (m.id.empty()) top.push_back(label(tr("Sending…"), TextRole::Caption, ThemeRole::TextSecondary));
-                w = column({row(std::move(top)), words(text, quiet ? ThemeRole::TextSecondary : ThemeRole::Text)}, space::xs);
+                if ((m.kind == M::Picture || m.kind == M::File) && !m.removed) w = column({row(std::move(top)), fileOf(m)}, space::xs);
+                else w = column({row(std::move(top)), words(text, quiet ? ThemeRole::TextSecondary : ThemeRole::Text)}, space::xs);
             }
             w->setKey(m.id.empty() ? "txn:" + m.txn : m.id);
             messages_col_->addChild(w);
@@ -354,6 +417,84 @@ private:
         // Looked at: the server is told, and the count by the room's name goes.
         if (r->unread > 0 || r->mentions > 0)
             for (auto m = r->messages.rbegin(); m != r->messages.rend(); ++m) if (!m->id.empty()) { engine_.read(r->id, m->id); break; }
+    }
+    // A picture or file among the messages: the picture itself once it's here, its name and size, and a way to keep it.
+    std::shared_ptr<Widget> fileOf(const chat::matrix::Message& m) {
+        using M = chat::matrix::Message;
+        Widgets parts;
+        if (m.kind == M::Picture && !m.address.empty()) {
+            Picture& p = pictures_[m.address];
+            if (p.ready) {
+                const float fit = std::min({1.0f, kPictureW / static_cast<float>(p.w), kPictureH / static_cast<float>(p.h)});
+                auto image = std::make_shared<ImageWidget>(*p.rgba, p.w, p.h);
+                image->setFixedSize(std::max(1.0f, static_cast<float>(p.w) * fit), std::max(1.0f, static_cast<float>(p.h) * fit));
+                image->setAccessibilityLabel(trf("Picture: {0}", {m.text}));
+                parts.push_back(row({image}));
+            } else if (!p.failed && !p.rgba) {
+                p.rgba = std::make_shared<const std::vector<uint8_t>>();       // (asked for: not asked for again)
+                const std::string path = chat::matrix::picturePath(m.address, 640, 480);
+                engine_.fetch(path, chat::matrix::oldPicturePath(path), [this, view = view_, at = m.address, name = m.text](bool ok, std::string bytes) {
+                    Picture got;
+                    if (!ok) std::cerr << "[Chat] a picture couldn't be fetched\n";
+                    auto rgba = std::make_shared<std::vector<uint8_t>>();
+                    got.ready = ok && pixelsOf(bytes, name, 640, *rgba, got.w, got.h);
+                    got.failed = !got.ready;
+                    got.rgba = std::move(rgba);
+                    XApplication::post([this, view, at, got = std::move(got)] {
+                        if (view != view_ || !pictures_.count(at)) return;
+                        pictures_[at] = got;
+                        drawRight();
+                        XApplication::requestFrame();
+                    });
+                });
+            }
+        }
+        std::string about = m.kind == M::Picture ? trf("Picture: {0}", {m.text}) : trf("File: {0}", {m.text});
+        if (m.size > 0) about += "  ·  " + sizeText(m.size);
+        Widgets line{words(about)};
+        if (!m.address.empty()) line.push_back(button(tr("Save…"), ThemeRole::SurfaceRaised, [this, at = m.address, name = safeName(m.text)] { save(at, name); }));
+        parts.push_back(row(std::move(line)));
+        return column(std::move(parts), space::xs);
+    }
+    // The person says where; then the whole file is fetched and written there.
+    void save(const std::string& address, const std::string& name) {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        XFileDialog::pickToSave(*bus, tr("Save File"), name, [this, address, name](XFileDialog::Picked p) {
+            if (p.cancelled) return;
+            if (!p.fd) { Toast::show(p.error.empty() ? tr("The file couldn't be written") : p.error); return; }
+            auto to = std::make_shared<fbx::xserver::UniqueFd>(std::move(p.fd));
+            engine_.fetch(chat::matrix::filePath(address), chat::matrix::filePath(address, true), [to, name](bool ok, std::string bytes) {
+                const bool written = ok && writeAll(to->get(), bytes);
+                XApplication::post([ok, written, name] {
+                    Toast::show(written ? trf("Saved {0}", {name}) : ok ? tr("The file couldn't be written") : tr("The file couldn't be fetched from the server"), 6000);
+                });
+            });
+        });
+    }
+    // A file the person picks goes to the open room. (The sandbox opens no paths: it's picked, and read at once.)
+    void attach() {
+        auto* bus = XApplication::getBus();
+        if (!bus || open_.empty()) return;
+        XFileDialog::pickToOpen(*bus, tr("Attach File"), "", [this, room = open_, view = view_](XFileDialog::Picked p) {
+            if (p.cancelled) return;
+            auto bytes = std::make_shared<std::string>();
+            if (!p.fd || !readAll(p.fd.get(), *bytes, kMostFile)) { Toast::show(p.error.empty() ? tr("That file couldn't be attached: it may be over 25 MB") : p.error, 6000); return; }
+            if (bytes->empty()) { Toast::show(tr("That file is empty.")); return; }
+            const std::string name = safeName(p.path.substr(p.path.find_last_of('/') + 1));
+            const std::string type = chat::matrix::typeOf(name);
+            // (A picture's size goes with it, so others can make room for it before it arrives.)
+            fbx::aside([this, room, view, bytes, name, type] {
+                std::vector<uint8_t> rgba;
+                uint32_t w = 0, h = 0, whole_w = 0, whole_h = 0;
+                if (chat::matrix::isPicture(type) && pixelsOf(*bytes, name, 16384, rgba, w, h)) { whole_w = w; whole_h = h; }
+                XApplication::post([this, room, view, bytes, name, type, whole_w, whole_h] {
+                    if (view != view_) return;
+                    to_bottom_ = 2;
+                    engine_.sendFile(room, name, type, std::move(*bytes), static_cast<int>(whole_w), static_cast<int>(whole_h));
+                });
+            });
+        });
     }
     void sendWritten() {
         if (!write_ || open_.empty()) return;

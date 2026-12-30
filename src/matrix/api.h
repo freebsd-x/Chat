@@ -17,6 +17,8 @@ struct Request {
     std::string body;           // JSON, or nothing
     bool with_token = true;     // sent with "Authorization: Bearer <access token>"
     int wait_ms = 0;            // how long the server may hold it before answering (sync)
+    std::string type = "application/json";      // what the body is
+    bool large = false;         // a file going up or coming down: given time while it's moving
 };
 
 // A part of a path or a query's value, with everything but letters, digits and -._~ escaped.
@@ -102,6 +104,23 @@ inline Request direct(const std::string& other) {
     b.set("preset", json::Value::of("trusted_private_chat")).set("is_direct", json::Value::of(true)).set("invite", json::Value::array().add(json::Value::of(other)));
     return {"POST", "/_matrix/client/v3/createRoom", json::text(b), true, 0};
 }
+// A file put on the server (its answer names the mxc:// address it has there).
+inline Request upload(const std::string& name, const std::string& type, std::string bytes) {
+    Request r{"POST", "/_matrix/media/v3/upload?filename=" + escaped(name), std::move(bytes), true, 0};
+    r.type = type.empty() ? "application/octet-stream" : type;
+    r.large = true;
+    return r;
+}
+// A message that is a picture (w and h its size, if known) or another file, already on the server at `mxc`.
+inline Request sendFile(const std::string& room, const std::string& txn, bool picture, const std::string& name, const std::string& mxc, const std::string& type, int64_t size, int w, int h) {
+    json::Value info = json::Value::object();
+    info.set("size", json::Value::of(size));
+    if (!type.empty()) info.set("mimetype", json::Value::of(type));
+    if (picture && w > 0 && h > 0) info.set("w", json::Value::of(int64_t{w})).set("h", json::Value::of(int64_t{h}));
+    json::Value b = json::Value::object();
+    b.set("msgtype", json::Value::of(picture ? "m.image" : "m.file")).set("body", json::Value::of(name)).set("filename", json::Value::of(name)).set("url", json::Value::of(mxc)).set("info", std::move(info));
+    return {"PUT", "/_matrix/client/v3/rooms/" + escaped(room) + "/send/m.room.message/" + escaped(txn), json::text(b), true, 0};
+}
 }  // namespace ask
 
 // "mxc://example.org/abc" -> the path its picture is fetched from (with the token), made no
@@ -111,7 +130,44 @@ inline std::string picturePath(std::string_view mxc, int w, int h) {
     const std::string_view rest = mxc.substr(6);
     const size_t slash = rest.find('/');
     if (slash == std::string_view::npos || slash == 0 || slash + 1 >= rest.size() || rest.find('/', slash + 1) != std::string_view::npos) return {};
+    if (rest.substr(0, slash).find_first_not_of('.') == std::string_view::npos || rest.substr(slash + 1).find_first_not_of('.') == std::string_view::npos) return {};      // ("." and ".." are places, not names)
     return "/_matrix/client/v1/media/thumbnail/" + escaped(rest.substr(0, slash)) + "/" + escaped(rest.substr(slash + 1)) + "?width=" + std::to_string(w) + "&height=" + std::to_string(h) + "&method=scale";
+}
+
+// "mxc://example.org/abc" -> the path the whole file is fetched from (with the token). `old`:
+// where servers from before 2024 have it (asked without a token's need, if the first isn't known there).
+inline std::string filePath(std::string_view mxc, bool old = false) {
+    if (mxc.substr(0, 6) != "mxc://") return {};
+    const std::string_view rest = mxc.substr(6);
+    const size_t slash = rest.find('/');
+    if (slash == std::string_view::npos || slash == 0 || slash + 1 >= rest.size() || rest.find('/', slash + 1) != std::string_view::npos) return {};
+    if (rest.substr(0, slash).find_first_not_of('.') == std::string_view::npos || rest.substr(slash + 1).find_first_not_of('.') == std::string_view::npos) return {};      // ("." and ".." are places, not names)
+    return std::string(old ? "/_matrix/media/v3/download/" : "/_matrix/client/v1/media/download/") + escaped(rest.substr(0, slash)) + "/" + escaped(rest.substr(slash + 1));
+}
+// The same for a picture made small, from the path picturePath gives.
+inline std::string oldPicturePath(std::string path) {
+    const std::string now = "/_matrix/client/v1/media/thumbnail/";
+    return path.compare(0, now.size(), now) == 0 ? "/_matrix/media/v3/thumbnail/" + path.substr(now.size()) : std::string();
+}
+// What a file is, by its name's ending: what's said of it when it's sent. Pictures we can show are told apart from the rest.
+inline std::string typeOf(std::string_view name) {
+    const size_t dot = name.rfind('.');
+    std::string end;
+    if (dot != std::string_view::npos) for (const char c : name.substr(dot + 1)) end += c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    static const std::pair<const char*, const char*> known[] = {
+        {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"png", "image/png"}, {"gif", "image/gif"}, {"webp", "image/webp"}, {"bmp", "image/bmp"},
+        {"pdf", "application/pdf"}, {"txt", "text/plain"}, {"zip", "application/zip"}, {"mp3", "audio/mpeg"}, {"flac", "audio/flac"}, {"ogg", "audio/ogg"},
+        {"wav", "audio/wav"}, {"mp4", "video/mp4"}, {"mkv", "video/x-matroska"}, {"webm", "video/webm"}};
+    for (const auto& [e, t] : known) if (end == e) return t;
+    return "application/octet-stream";
+}
+inline bool isPicture(std::string_view type) { return type == "image/jpeg" || type == "image/png" || type == "image/gif" || type == "image/webp" || type == "image/bmp"; }
+// The address an upload's answer gives; nothing if it isn't one.
+inline std::string uploaded(std::string_view body) {
+    json::Value j;
+    if (!json::read(body, j)) return {};
+    const std::string& at = j["content_uri"].str();
+    return filePath(at).empty() ? std::string() : at;
 }
 
 // ── What the answers say ────────────────────────────────────────────────────────────────

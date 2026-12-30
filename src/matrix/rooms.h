@@ -19,6 +19,8 @@ struct Message {
     enum Kind { Text, Emote, Notice, Picture, File, Encrypted, Change, Other } kind = Text;
     std::string text;           // what's shown: the words; a file's name; for a Change, what happened (set by the app)
     std::string address;        // a picture's or file's mxc:// address
+    int64_t size = 0;           // a file's, in bytes, as its sender says (0: not said)
+    int w = 0, h = 0;           // a picture's, as its sender says (0: not said)
     bool edited = false, removed = false, failed = false;
     // A Change: who joined, left, or what the room is now called.
     enum What { None, Joined, Left, Invited, Renamed } what = None;
@@ -123,6 +125,14 @@ public:
         m.txn = txn; m.from = me; m.when_ms = now_ms; m.text = text;
         it->second.messages.push_back(std::move(m));
     }
+    // The same for a file of ours: shown by its name while it goes up.
+    void sendingFile(const std::string& room_id, const std::string& txn, const std::string& name, int64_t size, int64_t now_ms) {
+        const auto it = rooms.find(room_id);
+        if (it == rooms.end()) return;
+        Message m;
+        m.txn = txn; m.from = me; m.when_ms = now_ms; m.text = name; m.kind = Message::File; m.size = size;
+        it->second.messages.push_back(std::move(m));
+    }
     void sent(const std::string& room_id, const std::string& txn, std::string_view body) {
         json::Value j;
         const auto it = rooms.find(room_id);
@@ -211,8 +221,19 @@ private:
             m.text = c["body"].str();
             if (kind == "m.emote") m.kind = Message::Emote;
             else if (kind == "m.notice") m.kind = Message::Notice;
-            else if (kind == "m.image") { m.kind = Message::Picture; m.address = c["url"].str(); }
-            else if (kind == "m.file" || kind == "m.audio" || kind == "m.video") { m.kind = Message::File; m.address = c["url"].str(); }
+            else if (kind == "m.image" || kind == "m.file" || kind == "m.audio" || kind == "m.video") {
+                m.kind = kind == "m.image" ? Message::Picture : Message::File;
+                m.address = c["url"].str();
+                // (A name, if it's given apart from the words that go with the file.)
+                if (!c["filename"].str().empty()) m.text = c["filename"].str();
+                // (What the sender says of it is only a hint: kept within what makes sense.)
+                const auto within = [](int64_t v, int64_t most) { return v < 0 || v > most ? int64_t{0} : v; };
+                m.size = within(c["info"]["size"].integer(), int64_t{1} << 40);
+                m.w = static_cast<int>(within(c["info"]["w"].integer(), 65535));
+                m.h = static_cast<int>(within(c["info"]["h"].integer(), 65535));
+                // (An encrypted room's file has its address elsewhere, and can't be read here yet.)
+                if (m.address.empty()) m.kind = Message::Other;
+            }
             else if (kind != "m.text") m.kind = Message::Other;
             if (kind.empty()) { m.removed = true; m.text.clear(); }      // (one that was removed comes with nothing in it)
         } else {

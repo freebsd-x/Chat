@@ -87,8 +87,9 @@ HttpResult send(const Server& server, const matrix::Request& request, const std:
     // (curl believes it connects here; the socket is the desktop's.)
     const std::string resolve_entry = server.host + ":" + std::to_string(server.port) + ":127.0.0.1";
     curl_slist* resolve = curl_slist_append(nullptr, resolve_entry.c_str());
-    curl_slist* hdrs = curl_slist_append(nullptr, "accept: application/json");
-    if (!request.body.empty()) hdrs = curl_slist_append(hdrs, "content-type: application/json");
+    curl_slist* hdrs = curl_slist_append(nullptr, request.large && request.method == "GET" ? "accept: */*" : "accept: application/json");
+    if (!request.body.empty()) hdrs = curl_slist_append(hdrs, ("content-type: " + request.type).c_str());
+    if (request.large) hdrs = curl_slist_append(hdrs, "expect:");      // (the file goes at once, not after a pause to be asked for)
     if (request.with_token && !token.empty()) hdrs = curl_slist_append(hdrs, ("authorization: Bearer " + token).c_str());
     const std::string url = server.text() + request.path;
 
@@ -114,7 +115,14 @@ HttpResult send(const Server& server, const matrix::Request& request, const std:
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &res.body);
     // (A sync is held by the server for as long as it was told it may be; the rest answer at once.)
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(request.wait_ms / 1000 + 30));
+    // A file is given as long as it takes while it's moving: it's given up when nothing has moved for a minute.
+    if (request.large) {
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(request.wait_ms / 1000 + 30));
+    }
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
         +[](void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int { return static_cast<const std::atomic<bool>*>(p)->load() ? 1 : 0; });

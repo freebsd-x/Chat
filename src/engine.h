@@ -107,6 +107,57 @@ public:
         fbx::aside([s = s_, room, event] { (void)s->go(s->kept.server, matrix::ask::read(room, event), s->kept.session.token); });
     }
 
+    // A file of ours: shown by its name at once, put on the server, then sent as a message of the room.
+    void sendFile(const std::string& room, const std::string& name, const std::string& type, std::string bytes, int w, int h) {
+        if (!s_ || bytes.empty()) return;
+        std::string txn;
+        {
+            std::lock_guard lk(s_->m);
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            txn = "fbx" + std::to_string(now) + "." + std::to_string(++s_->sent);
+            s_->rooms.sendingFile(room, txn, name, static_cast<int64_t>(bytes.size()), now);
+        }
+        told(s_);
+        fbx::aside([s = s_, room, txn, name, type, w, h, bytes = std::move(bytes)]() mutable {
+            const auto size = static_cast<int64_t>(bytes.size());
+            HttpResult r = s->go(s->kept.server, matrix::ask::upload(name, type, std::move(bytes)), s->kept.session.token);
+            const std::string at = r.ok() ? matrix::uploaded(r.body) : std::string();
+            if (!at.empty()) r = s->go(s->kept.server, matrix::ask::sendFile(room, txn, matrix::isPicture(type), name, at, type, size, w, h), s->kept.session.token);
+            {
+                std::lock_guard lk(s->m);
+                if (!at.empty() && r.ok()) s->rooms.sent(room, txn, r.body); else s->rooms.failed(room, txn);
+            }
+            told(s);
+        });
+    }
+
+    // What's at `path` on the server (a file, a picture made small), or at `old_path` if the server is one from
+    // before files were asked for with the token. A few at a time: a room full of pictures doesn't open a connection each.
+    void fetch(const std::string& path, const std::string& old_path, std::function<void(bool ok, std::string bytes)> done) {
+        if (!s_ || path.empty()) { done(false, {}); return; }
+        fbx::aside([s = s_, path, old_path, done = std::move(done)] {
+            {
+                std::unique_lock lk(s->m);
+                s->wake.wait(lk, [&] { return s->fetching < 4 || s->stop->load(); });
+                if (s->stop->load()) return;
+                ++s->fetching;
+            }
+            matrix::Request get{"GET", path, "", true, 0};
+            get.large = true;
+            HttpResult r = s->go(s->kept.server, get, s->kept.session.token);
+            if (!r.ok() && (r.status == 404 || r.status == 400) && !old_path.empty() && matrix::failure(r.body).code == "M_UNRECOGNIZED") {
+                get.path = old_path;
+                r = s->go(s->kept.server, get, s->kept.session.token);
+            }
+            {
+                std::lock_guard lk(s->m);
+                --s->fetching;
+            }
+            s->wake.notify_all();
+            if (!s->stop->load()) done(r.ok(), std::move(r.body));
+        });
+    }
+
     // A request whose answer nobody waits for (joining, leaving): the next sync shows what came of it.
     void ask(const matrix::Request& request) {
         if (!s_) return;
@@ -126,6 +177,7 @@ private:
         std::string detail;
         std::map<std::string, bool> asking;
         int sent = 0;
+        int fetching = 0;
     };
     std::shared_ptr<S> s_;
 

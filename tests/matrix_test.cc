@@ -258,6 +258,74 @@ TEST(Rooms, GoOnFromLaterSyncs) {
     EXPECT_EQ(r.since, "s4");
 }
 
+TEST(Files, AddressesAndWhatsSaidOfThem) {
+    EXPECT_EQ(chat::matrix::filePath("mxc://example.org/abc"), "/_matrix/client/v1/media/download/example.org/abc");
+    EXPECT_EQ(chat::matrix::filePath("mxc://example.org/a b", true), "/_matrix/media/v3/download/example.org/a%20b");
+    for (const char* bad : {"", "https://example.org/abc", "mxc://example.org", "mxc:///abc", "mxc://example.org/", "mxc://example.org/a/b", "mxc://a/../b", "mxc://../abc", "mxc://example.org/.."})
+        EXPECT_EQ(chat::matrix::filePath(bad), "") << bad;
+    EXPECT_EQ(chat::matrix::picturePath("mxc://example.org/..", 10, 10), "");
+    EXPECT_EQ(chat::matrix::oldPicturePath(chat::matrix::picturePath("mxc://example.org/abc", 320, 240)), "/_matrix/media/v3/thumbnail/example.org/abc?width=320&height=240&method=scale");
+    EXPECT_EQ(chat::matrix::oldPicturePath("/elsewhere"), "");
+    EXPECT_EQ(chat::matrix::typeOf("Holiday.JPG"), "image/jpeg");
+    EXPECT_EQ(chat::matrix::typeOf("notes"), "application/octet-stream");
+    EXPECT_EQ(chat::matrix::typeOf("a.tar.gz"), "application/octet-stream");
+    EXPECT_TRUE(chat::matrix::isPicture(chat::matrix::typeOf("x.webp")));
+    EXPECT_FALSE(chat::matrix::isPicture(chat::matrix::typeOf("x.svg"))) << "a drawing with scripts in it isn't shown as a picture";
+    EXPECT_EQ(chat::matrix::uploaded(R"({"content_uri": "mxc://example.org/new"})"), "mxc://example.org/new");
+    EXPECT_EQ(chat::matrix::uploaded(R"({"content_uri": "https://example.org/new"})"), "");
+    EXPECT_EQ(chat::matrix::uploaded("nothing"), "");
+
+    const Request up = ask::upload("my file.png", "image/png", std::string("\x89PNG\0\1", 6));
+    EXPECT_EQ(up.method, "POST");
+    EXPECT_EQ(up.path, "/_matrix/media/v3/upload?filename=my%20file.png");
+    EXPECT_EQ(up.type, "image/png");
+    EXPECT_EQ(up.body.size(), 6u);
+    EXPECT_TRUE(up.large);
+    const Request send = ask::sendFile("!r:example.org", "t9", true, "my file.png", "mxc://example.org/new", "image/png", 6, 640, 480);
+    EXPECT_EQ(send.path, "/_matrix/client/v3/rooms/%21r%3Aexample.org/send/m.room.message/t9");
+    json::Value b;
+    ASSERT_TRUE(json::read(send.body, b));
+    EXPECT_EQ(b["msgtype"].str(), "m.image");
+    EXPECT_EQ(b["body"].str(), "my file.png");
+    EXPECT_EQ(b["url"].str(), "mxc://example.org/new");
+    EXPECT_EQ(b["info"]["w"].integer(), 640);
+    EXPECT_EQ(b["info"]["size"].integer(), 6);
+    ASSERT_TRUE(json::read(ask::sendFile("!r:example.org", "t9", false, "a.pdf", "mxc://example.org/new", "application/pdf", 9, 0, 0).body, b));
+    EXPECT_EQ(b["msgtype"].str(), "m.file");
+    EXPECT_FALSE(b["info"].has("w"));
+}
+
+TEST(Files, AreReadFromARoomsMessages) {
+    Rooms rooms;
+    rooms.me = "@anna:example.org";
+    ASSERT_TRUE(rooms.take(R"({"next_batch": "s1", "rooms": {"join": {"!r:example.org": {"timeline": {"events": [
+        {"type": "m.room.message", "event_id": "$p", "sender": "@bob:example.org", "origin_server_ts": 1,
+         "content": {"msgtype": "m.image", "body": "look at this", "filename": "cat.jpg", "url": "mxc://example.org/cat", "info": {"w": 800, "h": 600, "size": 12345}}},
+        {"type": "m.room.message", "event_id": "$f", "sender": "@bob:example.org", "origin_server_ts": 2,
+         "content": {"msgtype": "m.file", "body": "plan.pdf", "url": "mxc://example.org/plan", "info": {"size": -5, "w": 99999999}}},
+        {"type": "m.room.message", "event_id": "$e", "sender": "@bob:example.org", "origin_server_ts": 3,
+         "content": {"msgtype": "m.image", "body": "secret.jpg", "file": {"url": "mxc://example.org/enc"}}}
+    ]}}}}})"));
+    const auto& ms = rooms.rooms["!r:example.org"].messages;
+    ASSERT_EQ(ms.size(), 3u);
+    EXPECT_EQ(ms[0].kind, Message::Picture);
+    EXPECT_EQ(ms[0].text, "cat.jpg");
+    EXPECT_EQ(ms[0].address, "mxc://example.org/cat");
+    EXPECT_EQ(ms[0].w, 800);
+    EXPECT_EQ(ms[0].h, 600);
+    EXPECT_EQ(ms[0].size, 12345);
+    EXPECT_EQ(ms[1].kind, Message::File);
+    EXPECT_EQ(ms[1].size, 0) << "a size that makes no sense isn't believed";
+    EXPECT_EQ(ms[1].w, 0);
+    EXPECT_EQ(ms[2].kind, Message::Other) << "an encrypted file can't be fetched yet";
+
+    rooms.sendingFile("!r:example.org", "t1", "mine.png", 77, 4);
+    EXPECT_EQ(rooms.rooms["!r:example.org"].messages.back().text, "mine.png");
+    EXPECT_EQ(rooms.rooms["!r:example.org"].messages.back().kind, Message::File);
+    rooms.failed("!r:example.org", "t1");
+    EXPECT_TRUE(rooms.rooms["!r:example.org"].messages.back().failed);
+}
+
 // ── The account's steps, with a made-up server in place of the network ────────────────────
 #include "../src/account.h"
 
