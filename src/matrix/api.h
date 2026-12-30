@@ -104,6 +104,10 @@ inline Request direct(const std::string& other) {
     b.set("preset", json::Value::of("trusted_private_chat")).set("is_direct", json::Value::of(true)).set("invite", json::Value::array().add(json::Value::of(other)));
     return {"POST", "/_matrix/client/v3/createRoom", json::text(b), true, 0};
 }
+// What the server keeps of the rooms for talking with one person (`content`: Rooms::nowDirect's).
+inline Request setDirect(const std::string& me, std::string content) {
+    return {"PUT", "/_matrix/client/v3/user/" + escaped(me) + "/account_data/m.direct", std::move(content), true, 0};
+}
 // A file put on the server (its answer names the mxc:// address it has there).
 inline Request upload(const std::string& name, const std::string& type, std::string bytes) {
     Request r{"POST", "/_matrix/media/v3/upload?filename=" + escaped(name), std::move(bytes), true, 0};
@@ -168,6 +172,47 @@ inline std::string uploaded(std::string_view body) {
     if (!json::read(body, j)) return {};
     const std::string& at = j["content_uri"].str();
     return filePath(at).empty() ? std::string() : at;
+}
+
+// What somebody typed to begin talking: a person ("@anna:example.org", "anna" on our own server), a room by its
+// address or ID ("#tea:example.org", "!abc:example.org"), or a matrix.to link to either. Nothing if it's none of those.
+struct Wanted {
+    enum Kind { Nothing, Person, Room } kind = Nothing;
+    std::string id;
+};
+inline Wanted wanted(std::string_view typed, std::string_view my_server) {
+    while (!typed.empty() && (typed.front() == ' ' || typed.front() == '\t')) typed.remove_prefix(1);
+    while (!typed.empty() && (typed.back() == ' ' || typed.back() == '\t' || typed.back() == '\n' || typed.back() == '\r')) typed.remove_suffix(1);
+    std::string t(typed);
+    for (const char* link : {"https://matrix.to/#/", "http://matrix.to/#/", "matrix.to/#/"})
+        if (t.compare(0, std::strlen(link), link) == 0) {
+            t.erase(0, std::strlen(link));
+            if (const size_t more = t.find_first_of("/?"); more != std::string::npos) t.resize(more);      // (an event in the room, or the servers to go by)
+            // (A link has its signs written as %23, %40, %21, %3A.)
+            std::string plain;
+            for (size_t i = 0; i < t.size(); ++i) {
+                const auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+                if (t[i] == '%' && i + 2 < t.size() + 0 && hex(t[i + 1]) >= 0 && hex(t[i + 2]) >= 0) { plain += static_cast<char>(hex(t[i + 1]) * 16 + hex(t[i + 2])); i += 2; }
+                else plain += t[i];
+            }
+            t = plain;
+            break;
+        }
+    if (t.empty() || t.size() > 255) return {};
+    for (const char c : t) if (static_cast<unsigned char>(c) <= 0x20 || c == 0x7f) return {};
+    const size_t colon = t.find(':');
+    const bool whole = colon != std::string::npos && colon > 1 && colon + 1 < t.size();
+    if (t[0] == '#' || t[0] == '!') return whole ? Wanted{Wanted::Room, t} : Wanted{};
+    if (t[0] == '@') return whole ? Wanted{Wanted::Person, t} : t.size() > 1 && colon == std::string::npos && !my_server.empty() ? Wanted{Wanted::Person, t + ":" + std::string(my_server)} : Wanted{};
+    if (colon != std::string::npos || t.find('/') != std::string::npos || my_server.empty()) return {};
+    return {Wanted::Person, "@" + t + ":" + std::string(my_server)};
+}
+// The room an answer to joining or making one names; nothing if it names none.
+inline std::string roomIn(std::string_view body) {
+    json::Value j;
+    if (!json::read(body, j)) return {};
+    const std::string& id = j["room_id"].str();
+    return id.size() > 1 && id[0] == '!' ? id : std::string();
 }
 
 // ── What the answers say ────────────────────────────────────────────────────────────────

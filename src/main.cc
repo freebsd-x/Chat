@@ -164,6 +164,7 @@ private:
     std::optional<chat::Kept> kept_;
     chat::Engine engine_;
     std::shared_ptr<std::atomic<bool>> giving_up_ = std::make_shared<std::atomic<bool>>(false);     // a sign-in under way
+    uint64_t asked_ = 0;                                 // goes up with each talk begun or given up: a late answer to an earlier one is dropped
     uint64_t view_ = 0;                                  // goes up when the account changes: late answers are dropped
     // Signing in.
     std::shared_ptr<TextInputWidget> server_, user_, password_;
@@ -180,6 +181,10 @@ private:
     // The open room's pictures, by their address: fetched and made into pixels once.
     struct Picture { bool ready = false, failed = false; std::shared_ptr<const std::vector<uint8_t>> rgba; uint32_t w = 0, h = 0; };
     std::map<std::string, Picture> pictures_;
+    bool starting_ = false;                             // the form for beginning a talk is in the room's place
+    std::shared_ptr<TextInputWidget> whom_;
+    std::shared_ptr<TextWidget> whom_wrong_;
+    std::shared_ptr<ButtonWidget> whom_go_;
     std::string to_open_;                               // a room asked for before the rooms are known
     int to_bottom_ = 0;                                  // frames until the last message is brought into view
     std::string drawn_room_;
@@ -264,7 +269,8 @@ private:
         status_ = label(tr("Connecting…"), TextRole::Caption, ThemeRole::TextSecondary);
         rooms_col_ = column({}, space::xs);
         rooms_col_->setArrowKeys(true);
-        auto left = column({row({wide(me), out}), status_, wide(std::make_shared<ScrollViewWidget>(rooms_col_))}, space::s);
+        auto begin = button(tr("Start a chat…"), ThemeRole::SurfaceRaised, [this] { starting_ = true; open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); });
+        auto left = column({row({wide(me), out}), begin, status_, wide(std::make_shared<ScrollViewWidget>(rooms_col_))}, space::s);
         left->setFixedSize(280.0f * textScale(), 0.0f);
         left->setPadding(space::m);
         left->setBackgroundColor(ThemeRole::Surface);
@@ -273,6 +279,7 @@ private:
         auto across = std::make_shared<FlexRow>(Widgets{left, right_});
         across->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         shown_ = {};
+        starting_ = false;
         open_.clear();
         drawn_room_.clear();
         set(wide(across));
@@ -284,7 +291,19 @@ private:
                       [](std::shared_ptr<std::atomic<bool>> stop) -> chat::Transport {
                           return [stop](const chat::Server& s, const chat::matrix::Request& r, const std::string& token) { return chat::send(s, r, token, *stop); };
                       },
-                      [this, view](chat::Shown shown) { XApplication::post([this, view, shown = std::move(shown)] { if (view == view_) took(shown); }); });
+                      [this, view](chat::Shown shown) { XApplication::post([this, view, shown = std::move(shown)] { if (view == view_) took(shown); }); },
+                      keptKeys(), [](uint8_t* to, size_t n) { ::arc4random_buf(to, n); },
+                      [](const std::string& keys) { return chat::storeWrite("keys", keys); });
+    }
+    // This device's keys for encrypted rooms, as they were kept. A file that's there but can't be read is
+    // set aside and new keys are made; if the server doesn't take those, the person is told (keys_refused).
+    chat::kept::Keys keptKeys() {
+        std::string file;
+        if (!chat::storeRead("keys", file) || file.empty()) return {};
+        if (auto keys = chat::kept::unpack(file)) return std::move(*keys);
+        std::cerr << "[Chat] the kept keys can't be read: new ones are made\n";
+        (void)chat::storeWrite("keys.unread", file);
+        return {};
     }
     void signOut(const std::string& why) {
         ++view_;
@@ -296,6 +315,8 @@ private:
             });
         engine_.stop();
         (void)chat::storeRemove("account");
+        // (The device is signed out: its keys open nothing that comes after, and the next sign-in is another device.)
+        (void)chat::storeRemove("keys");
         kept_.reset();
         showSignIn(why);
     }
@@ -303,10 +324,11 @@ private:
     void took(const chat::Shown& shown) {
         shown_ = shown;
         if (shown.state == chat::Shown::SignedOut) { signOut(tr("The server signed this computer out. Sign in again.")); return; }
-        status_->setText(shown.state == chat::Shown::Live ? "" : shown.state == chat::Shown::Connecting ? tr("Connecting…")
+        status_->setText(shown.keys_refused ? tr("Encrypted rooms can't be read on this computer now. Sign out and sign in again to set them up.")
+                         : shown.state == chat::Shown::Live ? "" : shown.state == chat::Shown::Connecting ? tr("Connecting…")
                          : shown.state == chat::Shown::Refused ? (shown.detail.empty() ? tr("The desktop didn't allow Chat to reach that server.") : shown.detail)
                          : shown.detail.empty() ? tr("Not connected. Trying again…") : trf("Not connected: {0} Trying again…", {shown.detail}));
-        if (!to_open_.empty() && shown.rooms && shown.rooms->rooms.count(to_open_)) { open_ = to_open_; to_open_.clear(); }
+        if (!to_open_.empty() && shown.rooms && shown.rooms->rooms.count(to_open_)) { open_ = to_open_; to_open_.clear(); starting_ = false; }
         notify(shown);
         drawRooms();
         drawRight();
@@ -315,12 +337,20 @@ private:
     void openFrom(const std::string& what) {
         if (what.compare(0, 5, "chat:") != 0 || what.size() == 5) return;
         to_open_ = what.substr(5);
+        starting_ = false;
         if (shown_.rooms && shown_.rooms->rooms.count(to_open_) && rooms_col_) { open_ = to_open_; to_open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); }
     }
     // Others' messages that came just now, but those of the room that's open while the person is at this window. Many at once are told of as one.
     void notify(const chat::Shown& shown) {
-        auto* bus = XApplication::getBus();
-        if (!bus || !shown.rooms) return;
+        if (!shown.rooms) return;
+        // An invitation: by whom, and to what.
+        for (const std::string& id : shown.invited) {
+            const auto it = shown.rooms->rooms.find(id);
+            if (it == shown.rooms->rooms.end()) continue;
+            const chat::matrix::Room& r = it->second;
+            const std::string who = r.invited_by.empty() ? std::string() : r.person(r.invited_by), where = titleOf(r);
+            post(who.empty() ? tr("Invitation") : who, who.empty() || who == where ? tr("Invited you to chat") : trf("Invited you to {0}", {where}), id);
+        }
         std::vector<const std::pair<std::string, chat::matrix::Message>*> tell;
         for (const auto& f : shown.fresh) if (!(XApplication::inFront() && f.first == open_) && shown.rooms->rooms.count(f.first)) tell.push_back(&f);
         if (tell.empty()) return;
@@ -328,20 +358,27 @@ private:
         for (size_t i = 0; i < (many ? 1 : tell.size()); ++i) {
             const chat::matrix::Room& r = shown.rooms->rooms.at(tell[i]->first);
             const std::string who = r.person(tell[i]->second.from), where = titleOf(r);
-            NotificationPayload p{};
-            per::put(p.app_name_, tr("Chat"));
-            per::put(p.title_, many ? trf("{0} new chat messages", {std::to_string(tell.size())}) : who == where ? who : trf("{0} in {1}", {who, where}));
-            per::put(p.message_, many ? trf("From {0} and others", {who}) : line(r, tell[i]->second));
-            const std::string opens = "chat:" + tell[i]->first;
-            bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::Post), {reinterpret_cast<const uint8_t*>(&p), sizeof(p)},
-                      [bus, opens](const XBusMessage& m) {
-                NotificationOpens o{};
-                std::memcpy(&o.id_, m.payload_, sizeof(o.id_));
-                if (opens.size() >= sizeof(o.what_)) return;       // (a room's name too long to be passed on: clicking brings Chat to the front, no more)
-                per::put(o.what_, opens);
-                if (o.id_) bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::SetOpens), {reinterpret_cast<const uint8_t*>(&o), sizeof(o)}, nullptr);
-            });
+            post(many ? trf("{0} new chat messages", {std::to_string(tell.size())}) : who == where ? who : trf("{0} in {1}", {who, where}),
+                 many ? trf("From {0} and others", {who}) : line(r, tell[i]->second), tell[i]->first);
         }
+    }
+    // A notification of ours; clicking it opens `room`.
+    static void post(const std::string& title, const std::string& message, const std::string& room) {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        NotificationPayload p{};
+        per::put(p.app_name_, tr("Chat"));
+        per::put(p.title_, title);
+        per::put(p.message_, message);
+        const std::string opens = "chat:" + room;
+        bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::Post), {reinterpret_cast<const uint8_t*>(&p), sizeof(p)},
+                  [bus, opens](const XBusMessage& m) {
+            NotificationOpens o{};
+            std::memcpy(&o.id_, m.payload_, sizeof(o.id_));
+            if (opens.size() >= sizeof(o.what_)) return;       // (a room's name too long to be passed on: clicking brings Chat to the front, no more)
+            per::put(o.what_, opens);
+            if (o.id_) bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::SetOpens), {reinterpret_cast<const uint8_t*>(&o), sizeof(o)}, nullptr);
+        });
     }
     [[nodiscard]] const chat::matrix::Room* room() const {
         if (!shown_.rooms) return nullptr;
@@ -381,7 +418,7 @@ private:
             std::string under = r->is_invite ? tr("Invitation") : r->messages.empty() ? "" : line(*r, r->messages.back());
             if (const size_t nl = under.find('\n'); nl != std::string::npos) under.resize(nl);
             auto b = std::make_shared<ButtonWidget>(column({row(std::move(top)), label(under, TextRole::Caption, ThemeRole::TextSecondary)}, space::xs),
-                                                    [this, id = r->id] { open_ = id; drawRooms(); drawRight(); XApplication::requestFrame(); });
+                                                    [this, id = r->id] { open_ = id; starting_ = false; to_open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); });
             b->setKey(r->id);
             b->setChosen(here);
             if (here) b->setBackgroundColor(ThemeRole::AccentSubtle); else b->setBackgroundColor(kTransparent);
@@ -393,7 +430,51 @@ private:
     }
 
     // ── The open room ───────────────────────────────────────────────────────────────────
+    // Beginning a talk: who with, or which room, is typed where the room would be.
+    void drawStart() {
+        if (drawn_room_ == "\x01start") return;       // (as it was: what's being typed stays)
+        drawn_room_ = "\x01start";
+        messages_.reset();
+        whom_ = field("Person or room", "@anna:matrix.org or #room:matrix.org", false);
+        whom_->setAutofocus(true);
+        whom_->setOnSubmit([this](const std::string&) { startTalk(); });
+        whom_wrong_ = words("", ThemeRole::Danger);
+        whom_go_ = button(tr("Start"), ThemeRole::AccentFill, [this] { startTalk(); });
+        auto cancel = button(tr("Cancel"), ThemeRole::SurfaceRaised, [this] { starting_ = false; ++asked_; drawRight(); XApplication::requestFrame(); });
+        auto form = column({label(tr("Start a chat"), TextRole::Title, ThemeRole::Text),
+                            words(tr("Type a person's ID to talk with them alone, or a room's address to go into it."), ThemeRole::TextSecondary),
+                            whom_, whom_wrong_, row({whom_go_, cancel})}, space::m);
+        form->setFixedSize(420.0f * textScale(), 0.0f);
+        right_->clearChildren();
+        right_->addChild(row({form}));
+    }
+    void startTalk() {
+        if (!whom_ || !kept_) return;
+        const auto say = [this](const std::string& what, bool again) { whom_wrong_->setText(what); whom_go_->setEnabled(again); XApplication::requestFrame(); };
+        const chat::matrix::Wanted w = chat::matrix::wanted(whom_->text(), chat::matrix::serverOf(kept_->session.user_id));
+        if (w.kind == chat::matrix::Wanted::Nothing) return say(tr("Type a person's ID such as @anna:matrix.org, or a room's address such as #room:matrix.org."), true);
+        if (w.id == kept_->session.user_id) return say(tr("That's you."), true);
+        say(tr("One moment…"), false);
+        engine_.begin(w, [this, view = view_, asked = ++asked_, person = w.kind == chat::matrix::Wanted::Person](std::string room, std::string code, std::string words) {
+            XApplication::post([this, view, asked, person, room, code, words] {
+                if (view != view_ || asked != asked_ || !starting_) return;
+                if (room.empty()) {
+                    whom_wrong_->setText(code == "M_NOT_FOUND" || code == "M_UNKNOWN" ? (person ? tr("Nobody was found by that ID.") : tr("No room was found at that address."))
+                                         : code == "M_FORBIDDEN" ? (person ? tr("That person can't be invited.") : tr("You can't go into that room: it may need an invitation."))
+                                         : code == "M_LIMIT_EXCEEDED" ? tr("Too many tries. Wait a little and try again.")
+                                         : !words.empty() ? words : tr("That didn't work."));
+                    whom_go_->setEnabled(true);
+                    XApplication::requestFrame();
+                    return;
+                }
+                // (The room shows with the next sync: it's opened when it does.)
+                openFrom("chat:" + room);
+                if (!to_open_.empty()) { starting_ = true; whom_wrong_->setText(tr("One moment…")); XApplication::requestFrame(); }
+            });
+        });
+    }
     void drawRight() {
+        if (starting_) { drawStart(); return; }
         const chat::matrix::Room* r = room();
         if (!r) {
             drawn_room_.clear();
@@ -423,12 +504,12 @@ private:
             write_->setAutofocus(true);
             write_->setOnSubmit([this](const std::string&) { sendWritten(); });
             auto head = column({label(titleOf(*r), TextRole::Subtitle, ThemeRole::Text)}, space::xs);
-            if (r->encrypted) head->addChild(words(tr("This room is encrypted. Chat can't read or write encrypted messages yet."), ThemeRole::TextSecondary));
+            if (r->encrypted) head->addChild(words(tr("Encrypted: only the people in this room can read it."), ThemeRole::TextSecondary));
             right_->clearChildren();
             right_->setGap(space::m);
             right_->addChild(head);
             right_->addChild(messages_);
-            if (!r->encrypted) right_->addChild(row({button(tr("Attach…"), ThemeRole::SurfaceRaised, [this] { attach(); }), write_, button(tr("Send"), ThemeRole::AccentFill, [this] { sendWritten(); })}));
+            right_->addChild(row({button(tr("Attach…"), ThemeRole::SurfaceRaised, [this] { attach(); }), write_, button(tr("Send"), ThemeRole::AccentFill, [this] { sendWritten(); })}));
             pictures_.clear();
             drawn_room_ = r->id;
         }
@@ -441,7 +522,7 @@ private:
             if (m.kind == M::Change) w = label(line(*r, m), TextRole::Caption, ThemeRole::TextSecondary);
             else {
                 const bool quiet = m.removed || m.kind == M::Encrypted || m.kind == M::Other;
-                std::string text = m.removed ? tr("Message removed") : m.kind == M::Encrypted ? tr("Encrypted message: it can't be read here yet.") : m.kind == M::Other ? tr("A kind of message Chat can't show yet.")
+                std::string text = m.removed ? tr("Message removed") : m.kind == M::Encrypted ? tr("Encrypted message: it can't be read on this computer.") : m.kind == M::Other ? tr("A kind of message Chat can't show yet.")
                                  : m.kind == M::Emote ? "* " + r->person(m.from) + " " + m.text : line(*r, m);
                 if (m.edited && !m.removed) text += " " + tr("(edited)");
                 auto who = label(r->person(m.from), TextRole::Caption, m.from == kept_->session.user_id ? ThemeRole::AccentText : ThemeRole::TextSecondary);
@@ -476,10 +557,18 @@ private:
                 parts.push_back(row({image}));
             } else if (!p.failed && !p.rgba) {
                 p.rgba = std::make_shared<const std::vector<uint8_t>>();       // (asked for: not asked for again)
-                const std::string path = chat::matrix::picturePath(m.address, 640, 480);
-                engine_.fetch(path, chat::matrix::oldPicturePath(path), [this, view = view_, at = m.address, name = m.text](bool ok, std::string bytes) {
+                // (An encrypted picture is fetched whole: the server can't make a small one of what it can't see.)
+                const bool sealed = !m.opens.empty();
+                const std::string path = sealed ? chat::matrix::filePath(m.address) : chat::matrix::picturePath(m.address, 640, 480);
+                const std::string old_path = sealed ? chat::matrix::filePath(m.address, true) : chat::matrix::oldPicturePath(path);
+                engine_.fetch(path, old_path, [this, view = view_, at = m.address, name = m.text, of = m](bool ok, std::string bytes) {
                     Picture got;
                     if (!ok) std::cerr << "[Chat] a picture couldn't be fetched\n";
+                    if (ok) {
+                        auto opened = chat::secureOpened(of, std::move(bytes));
+                        ok = opened.has_value();
+                        if (ok) bytes = std::move(*opened); else { bytes.clear(); std::cerr << "[Chat] a picture isn't what its sender uploaded: not shown\n"; }
+                    }
                     auto rgba = std::make_shared<std::vector<uint8_t>>();
                     got.ready = ok && pixelsOf(bytes, name, 640, *rgba, got.w, got.h);
                     got.failed = !got.ready;
@@ -496,22 +585,30 @@ private:
         std::string about = m.kind == M::Picture ? trf("Picture: {0}", {m.text}) : trf("File: {0}", {m.text});
         if (m.size > 0) about += "  ·  " + sizeText(m.size);
         Widgets line{words(about)};
-        if (!m.address.empty()) line.push_back(button(tr("Save…"), ThemeRole::SurfaceRaised, [this, at = m.address, name = safeName(m.text)] { save(at, name); }));
+        if (!m.address.empty()) line.push_back(button(tr("Save…"), ThemeRole::SurfaceRaised, [this, of = m, name = safeName(m.text)] { save(of, name); }));
         parts.push_back(row(std::move(line)));
         return column(std::move(parts), space::xs);
     }
     // The person says where; then the whole file is fetched and written there.
-    void save(const std::string& address, const std::string& name) {
+    void save(const chat::matrix::Message& of, const std::string& name) {
+        const std::string address = of.address;
         auto* bus = XApplication::getBus();
         if (!bus) return;
-        XFileDialog::pickToSave(*bus, tr("Save File"), name, [this, address, name](XFileDialog::Picked p) {
+        XFileDialog::pickToSave(*bus, tr("Save File"), name, [this, address, name, of](XFileDialog::Picked p) {
             if (p.cancelled) return;
             if (!p.fd) { Toast::show(p.error.empty() ? tr("The file couldn't be written") : p.error); return; }
             auto to = std::make_shared<fbx::xserver::UniqueFd>(std::move(p.fd));
-            engine_.fetch(chat::matrix::filePath(address), chat::matrix::filePath(address, true), [to, name](bool ok, std::string bytes) {
-                const bool written = ok && writeAll(to->get(), bytes);
-                XApplication::post([ok, written, name] {
-                    Toast::show(written ? trf("Saved {0}", {name}) : ok ? tr("The file couldn't be written") : tr("The file couldn't be fetched from the server"), 6000);
+            engine_.fetch(chat::matrix::filePath(address), chat::matrix::filePath(address, true), [to, name, of](bool ok, std::string bytes) {
+                // (An encrypted room's file is opened first; one that isn't what its sender uploaded isn't written.)
+                bool right = true;
+                if (ok) {
+                    auto opened = chat::secureOpened(of, std::move(bytes));
+                    right = opened.has_value();
+                    if (right) bytes = std::move(*opened);
+                }
+                const bool written = ok && right && writeAll(to->get(), bytes);
+                XApplication::post([ok, right, written, name] {
+                    Toast::show(written ? trf("Saved {0}", {name}) : !ok ? tr("The file couldn't be fetched from the server") : !right ? tr("The file isn't what its sender uploaded: not saved") : tr("The file couldn't be written"), 6000);
                 });
             });
         });

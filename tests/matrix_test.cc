@@ -317,7 +317,10 @@ TEST(Files, AreReadFromARoomsMessages) {
     EXPECT_EQ(ms[1].kind, Message::File);
     EXPECT_EQ(ms[1].size, 0) << "a size that makes no sense isn't believed";
     EXPECT_EQ(ms[1].w, 0);
-    EXPECT_EQ(ms[2].kind, Message::Other) << "an encrypted file can't be fetched yet";
+    EXPECT_NE(ms[2].kind, Message::Other) << "a file with a key of its own has its address with the key";
+    EXPECT_FALSE(ms[2].address.empty());
+    EXPECT_FALSE(ms[2].opens.empty());
+    EXPECT_TRUE(ms[0].opens.empty());
 
     rooms.sendingFile("!r:example.org", "t1", "mine.png", 77, 4);
     EXPECT_EQ(rooms.rooms["!r:example.org"].messages.back().text, "mine.png");
@@ -352,6 +355,78 @@ TEST(Rooms, SayWhatCameJustNow) {
     EXPECT_TRUE(rooms.fresh.empty());
     ASSERT_TRUE(rooms.take(sync("s5", R"({"type": "m.room.member", "event_id": "$j", "sender": "@carl:example.org", "state_key": "@carl:example.org", "origin_server_ts": 6, "content": {"membership": "join"}})")));
     EXPECT_TRUE(rooms.fresh.empty());
+}
+
+TEST(Rooms, SayWhoInvitedUsJustNow) {
+    Rooms rooms;
+    rooms.me = "@anna:example.org";
+    const auto invite = [](const char* batch, const char* room) {
+        return std::string(R"({"next_batch": ")") + batch + R"(", "rooms": {"invite": {")" + room + R"(": {"invite_state": {"events": [
+            {"type": "m.room.name", "state_key": "", "sender": "@bob:example.org", "content": {"name": "Tea"}},
+            {"type": "m.room.member", "state_key": "@bob:example.org", "sender": "@bob:example.org", "content": {"membership": "join", "displayname": "Bob"}},
+            {"type": "m.room.member", "state_key": "@anna:example.org", "sender": "@bob:example.org", "content": {"membership": "invite"}}]}}}}})";
+    };
+    // One that was waiting when the app started is in the list, and not news.
+    ASSERT_TRUE(rooms.take(invite("s1", "!old:example.org")));
+    EXPECT_TRUE(rooms.invited.empty());
+    EXPECT_EQ(rooms.rooms["!old:example.org"].invited_by, "@bob:example.org");
+    ASSERT_TRUE(rooms.take(invite("s2", "!new:example.org")));
+    ASSERT_EQ(rooms.invited.size(), 1u);
+    EXPECT_EQ(rooms.invited[0], "!new:example.org");
+    EXPECT_EQ(rooms.rooms["!new:example.org"].person(rooms.rooms["!new:example.org"].invited_by), "Bob");
+    // Said once: the same invitation in a later sync isn't news again.
+    ASSERT_TRUE(rooms.take(invite("s3", "!new:example.org")));
+    EXPECT_TRUE(rooms.invited.empty());
+}
+
+TEST(Talks, WhatsTypedToBeginOne) {
+    using chat::matrix::Wanted;
+    const auto w = [](const char* typed) { return chat::matrix::wanted(typed, "example.org"); };
+    EXPECT_EQ(w(" @bob:matrix.org ").kind, Wanted::Person);
+    EXPECT_EQ(w(" @bob:matrix.org ").id, "@bob:matrix.org");
+    EXPECT_EQ(w("bob").id, "@bob:example.org");
+    EXPECT_EQ(w("@bob").id, "@bob:example.org");
+    EXPECT_EQ(w("#tea:matrix.org").kind, Wanted::Room);
+    EXPECT_EQ(w("!abc:matrix.org").id, "!abc:matrix.org");
+    EXPECT_EQ(w("https://matrix.to/#/@bob:matrix.org").id, "@bob:matrix.org");
+    EXPECT_EQ(w("https://matrix.to/#/%23tea%3Amatrix.org?via=matrix.org").id, "#tea:matrix.org");
+    EXPECT_EQ(w("https://matrix.to/#/!abc:matrix.org/$event?via=x").id, "!abc:matrix.org");
+    EXPECT_EQ(w("#tea:matrix.org").kind, Wanted::Room);
+    for (const char* bad : {"", "   ", "#tea", "!abc", "@:x", "@", "two words", "https://example.org/x", "bob:example.org", "#:x", "@bob:", "a\tb", "https://matrix.to/#/"})
+        EXPECT_EQ(w(bad).kind, Wanted::Nothing) << bad;
+    EXPECT_EQ(chat::matrix::wanted("bob", "").kind, Wanted::Nothing) << "no server to put a bare name on";
+    EXPECT_EQ(chat::matrix::wanted(std::string(300, 'a'), "example.org").kind, Wanted::Nothing);
+
+    EXPECT_EQ(chat::matrix::roomIn(R"({"room_id": "!new:example.org"})"), "!new:example.org");
+    EXPECT_EQ(chat::matrix::roomIn(R"({"room_id": "new"})"), "");
+    EXPECT_EQ(chat::matrix::roomIn("<html>"), "");
+    const Request set = ask::setDirect("@anna:example.org", R"({"@bob:example.org":["!new:example.org"]})");
+    EXPECT_EQ(set.method, "PUT");
+    EXPECT_EQ(set.path, "/_matrix/client/v3/user/%40anna%3Aexample.org/account_data/m.direct");
+}
+
+TEST(Talks, TheRoomsForOnePersonAreKeptWhole) {
+    Rooms rooms;
+    rooms.me = "@anna:example.org";
+    ASSERT_TRUE(rooms.take(R"({"next_batch": "s1",
+        "account_data": {"events": [{"type": "m.direct", "content": {"@bob:example.org": ["!gone:example.org", "!bob:example.org"], "@carl:example.org": ["!carl:example.org"]}}]},
+        "rooms": {"join": {"!bob:example.org": {"timeline": {"events": []}}, "!new:example.org": {"timeline": {"events": []}}}}})"));
+    EXPECT_TRUE(rooms.rooms["!bob:example.org"].direct);
+    EXPECT_FALSE(rooms.rooms["!new:example.org"].direct);
+    EXPECT_EQ(rooms.directWith("@bob:example.org"), "!bob:example.org");
+    EXPECT_EQ(rooms.directWith("@carl:example.org"), "") << "a room we aren't in isn't one to open";
+    EXPECT_EQ(rooms.directWith("@dora:example.org"), "");
+    // A new one: what the server is given has the others in it still.
+    json::Value all;
+    ASSERT_TRUE(json::read(rooms.nowDirect("@dora:example.org", "!new:example.org"), all));
+    EXPECT_EQ(all["@dora:example.org"].items.size(), 1u);
+    EXPECT_EQ(all["@dora:example.org"].items[0].str(), "!new:example.org");
+    EXPECT_EQ(all["@bob:example.org"].items.size(), 2u);
+    EXPECT_EQ(all["@carl:example.org"].items[0].str(), "!carl:example.org");
+    EXPECT_TRUE(rooms.rooms["!new:example.org"].direct);
+    EXPECT_EQ(rooms.directWith("@dora:example.org"), "!new:example.org");
+    ASSERT_TRUE(json::read(rooms.nowDirect("@dora:example.org", "!new:example.org"), all));
+    EXPECT_EQ(all["@dora:example.org"].items.size(), 1u) << "noted once";
 }
 
 // ── The account's steps, with a made-up server in place of the network ────────────────────

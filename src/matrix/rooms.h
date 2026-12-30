@@ -8,12 +8,15 @@
 #include "api.h"
 
 #include <algorithm>
+#include <functional>
+#include <optional>
 
 namespace chat::matrix {
 
 struct Message {
     std::string id;             // the event's; "" while ours is on its way
     std::string txn;            // ours: the name it was sent under
+    bool local = false;         // ours as it was written here, until the server's copy of it comes (which has, for a picture, where it is)
     std::string from;           // a user ID
     int64_t when_ms = 0;        // as the sender's server says
     enum Kind { Text, Emote, Notice, Picture, File, Encrypted, Change, Other } kind = Text;
@@ -25,6 +28,8 @@ struct Message {
     // A Change: who joined, left, or what the room is now called.
     enum What { None, Joined, Left, Invited, Renamed } what = None;
     std::string about;          // whom it happened to, or the new name
+    std::string opens;          // a picture's or file's from an encrypted room: how what's fetched is opened (JSON, attached.h); "" if it's fetched as it is
+    std::string sealed;         // an Encrypted one's content as it came (JSON), to be tried again when its key has come
 };
 
 struct Room {
@@ -34,6 +39,7 @@ struct Room {
     std::vector<std::string> heroes;                    // whom to call it after if it has no name
     int64_t joined = 0, invited = 0;                    // how many people, as the server counts them
     bool encrypted = false, direct = false, is_invite = false;
+    std::string invited_by;                             // an invitation's: who asked us in (a user ID; "" if it isn't said)
     int64_t unread = 0, mentions = 0;
     std::string earlier;                                // where older messages are asked from; "" none known
     std::vector<Message> messages;
@@ -69,12 +75,13 @@ public:
         json::Value j;
         if (!json::read(body, j) || j["next_batch"].str().empty()) return false;
         fresh.clear();
+        invited.clear();
         const bool first = since.empty();
         // Which rooms are for talking with one person (account data m.direct: user -> rooms).
         for (const json::Value& e : j["account_data"]["events"].items)
             if (e["type"].str() == "m.direct") {
                 direct_.clear();
-                for (const auto& [user, list] : e["content"].members) for (const json::Value& r : list.items) direct_.push_back(r.str());
+                for (const auto& [user, list] : e["content"].members) for (const json::Value& r : list.items) direct_[user].push_back(r.str());
                 for (auto& [id, room] : rooms) room.direct = isDirect(id);
             }
         for (const auto& [id, r] : j["rooms"]["join"].members) {
@@ -104,6 +111,8 @@ public:
                     if (const Message* m = find(room, id); m && m->from != me && m->kind != Message::Change && !m->removed) fresh.emplace_back(room.id, *m);
         }
         for (const auto& [id, r] : j["rooms"]["invite"].members) {
+            // (One that came just now is worth telling the person of; one that was waiting at the start is in the list.)
+            if (!first && !rooms.count(id)) invited.push_back(id);
             Room& room = rooms[id];
             room.id = id;
             room.is_invite = true;
@@ -129,14 +138,62 @@ public:
     }
 
     // Ours, shown at once while it's on its way; the answer to its request gives its ID (sent()), or it failed().
+    // The room for talking with `user` alone that we're in (or invited to), if there's one: the last made.
+    [[nodiscard]] std::string directWith(const std::string& user) const {
+        const auto d = direct_.find(user);
+        if (d != direct_.end()) for (auto id = d->second.rbegin(); id != d->second.rend(); ++id) if (rooms.count(*id)) return *id;
+        return {};
+    }
+    // `room` is now one for talking with `user` alone: noted here, and returned as what the server keeps of all such
+    // rooms (the m.direct account data's whole content: the server holds what it's given, so the others go with it).
+    [[nodiscard]] std::string nowDirect(const std::string& user, const std::string& room) {
+        auto& list = direct_[user];
+        if (std::find(list.begin(), list.end(), room) == list.end()) list.push_back(room);
+        if (const auto it = rooms.find(room); it != rooms.end()) it->second.direct = true;
+        json::Value all = json::Value::object();
+        for (const auto& [who, ids] : direct_) {
+            json::Value a = json::Value::array();
+            for (const std::string& id : ids) a.add(json::Value::of(id));
+            all.set(who, std::move(a));
+        }
+        return json::text(all);
+    }
+
     // After a take: the messages it brought that the person hasn't seen (room ID, message). None from the first, which brings what was already there.
     std::vector<std::pair<std::string, Message>> fresh;
+
+    // For encrypted rooms: reads an m.room.encrypted event of a room, giving the type and content it
+    // really has (e2e.h does that); nothing while its key isn't here. Unset, such messages stay unread.
+    std::function<std::optional<std::pair<std::string, json::Value>>(const std::string& room, const json::Value& event)> opener;
+    // Keys have come: the messages that couldn't be read are tried again. How many now can be.
+    size_t reopen() {
+        size_t read = 0;
+        if (!opener) return 0;
+        for (auto& [id, room] : rooms) {
+            for (auto& m : room.messages) {
+                if (m.kind != Message::Encrypted || m.sealed.empty()) continue;
+                json::Value e = json::Value::object(), content;
+                if (!json::read(m.sealed, content)) continue;
+                e.set("type", json::Value::of("m.room.encrypted")).set("event_id", json::Value::of(m.id)).set("sender", json::Value::of(m.from))
+                 .set("origin_server_ts", json::Value::of(m.when_ms)).set("content", std::move(content));
+                Room scratch;   // (the same way in as any event; what comes of it takes the unread one's place)
+                scratch.id = room.id;
+                event(scratch, e, false);
+                if (scratch.messages.size() != 1 || scratch.messages[0].kind == Message::Encrypted) continue;
+                m = std::move(scratch.messages[0]);
+                ++read;
+            }
+        }
+        return read;
+    }
+    // ... and the rooms we were invited to just now.
+    std::vector<std::string> invited;
 
     void sending(const std::string& room_id, const std::string& txn, const std::string& text, int64_t now_ms) {
         const auto it = rooms.find(room_id);
         if (it == rooms.end()) return;
         Message m;
-        m.txn = txn; m.from = me; m.when_ms = now_ms; m.text = text;
+        m.txn = txn; m.local = true; m.from = me; m.when_ms = now_ms; m.text = text;
         it->second.messages.push_back(std::move(m));
     }
     // The same for a file of ours: shown by its name while it goes up.
@@ -144,7 +201,7 @@ public:
         const auto it = rooms.find(room_id);
         if (it == rooms.end()) return;
         Message m;
-        m.txn = txn; m.from = me; m.when_ms = now_ms; m.text = name; m.kind = Message::File; m.size = size;
+        m.txn = txn; m.local = true; m.from = me; m.when_ms = now_ms; m.text = name; m.kind = Message::File; m.size = size;
         it->second.messages.push_back(std::move(m));
     }
     void sent(const std::string& room_id, const std::string& txn, std::string_view body) {
@@ -171,8 +228,10 @@ public:
     }
 
 private:
-    std::vector<std::string> direct_;
-    [[nodiscard]] bool isDirect(const std::string& id) const { return std::find(direct_.begin(), direct_.end(), id) != direct_.end(); }
+    std::map<std::string, std::vector<std::string>> direct_;       // a person -> the rooms for talking with them alone
+    [[nodiscard]] bool isDirect(const std::string& id) const {
+        return std::any_of(direct_.begin(), direct_.end(), [&](const auto& d) { return std::find(d.second.begin(), d.second.end(), id) != d.second.end(); });
+    }
     static Message* find(Room& room, const std::string& id) {
         for (Message& m : room.messages) if (m.id == id) return &m;
         return nullptr;
@@ -193,6 +252,7 @@ private:
             const bool was_in = room.names.count(who) != 0;
             if (how == "join" || how == "invite") room.names[who] = c["displayname"].str();
             else room.names.erase(who);
+            if (how == "invite" && who == me && !me.empty()) room.invited_by = e["sender"].str();
             if (change) {
                 change->about = who;
                 if (how == "join" && !was_in) change->what = Message::Joined;
@@ -202,10 +262,22 @@ private:
         }
     }
 
-    void event(Room& room, const json::Value& e, bool at_end) {
+    void event(Room& room, const json::Value& sent, bool at_end) {
+        // An encrypted one is read first, and then is what it says inside (from whom and when stay the server's word).
+        json::Value read;
+        if (opener && sent["type"].str() == "m.room.encrypted" && !sent.has("state_key")) {
+            if (auto inside = opener(room.id, sent); inside && inside->first != "m.room.encrypted") {
+                read = sent;
+                read.set("type", json::Value::of(inside->first)).set("content", std::move(inside->second));
+                read.members.erase(std::remove_if(read.members.begin(), read.members.end(), [](const auto& m) { return m.first == "state_key"; }), read.members.end());
+            }
+        }
+        const json::Value& e = read.isObject() ? read : sent;
         const std::string& type = e["type"].str();
         const std::string& id = e["event_id"].str();
-        if (id.empty() || find(room, id)) return;
+        if (id.empty()) return;
+        // (Known already; but ours as it was written here gives way to the server's copy, also when the answer to sending it came first.)
+        for (const Message& known : room.messages) if (known.id == id && !known.local) return;
         Message m;
         m.id = id;
         m.from = e["sender"].str();
@@ -223,6 +295,7 @@ private:
             return;
         } else if (type == "m.room.encrypted") {
             m.kind = Message::Encrypted;
+            if (std::string kept = json::text(c); kept.size() <= 128 * 1024) m.sealed = std::move(kept);
         } else if (type == "m.room.message") {
             const std::string& rel = c["m.relates_to"]["rel_type"].str();
             if (rel == "m.replace") {
@@ -238,6 +311,12 @@ private:
             else if (kind == "m.image" || kind == "m.file" || kind == "m.audio" || kind == "m.video") {
                 m.kind = kind == "m.image" ? Message::Picture : Message::File;
                 m.address = c["url"].str();
+                // (From an encrypted room the file is encrypted too, with a key of its own that's in the message.)
+                if (m.address.empty() && c["file"].isObject()) {
+                    m.address = c["file"]["url"].str();
+                    m.opens = json::text(c["file"]);
+                    if (m.opens.size() > 4096) { m.opens.clear(); m.address.clear(); }
+                }
                 // (A name, if it's given apart from the words that go with the file.)
                 if (!c["filename"].str().empty()) m.text = c["filename"].str();
                 // (What the sender says of it is only a hint: kept within what makes sense.)
@@ -245,7 +324,6 @@ private:
                 m.size = within(c["info"]["size"].integer(), int64_t{1} << 40);
                 m.w = static_cast<int>(within(c["info"]["w"].integer(), 65535));
                 m.h = static_cast<int>(within(c["info"]["h"].integer(), 65535));
-                // (An encrypted room's file has its address elsewhere, and can't be read here yet.)
                 if (m.address.empty()) m.kind = Message::Other;
             }
             else if (kind != "m.text") m.kind = Message::Other;
@@ -255,7 +333,11 @@ private:
         }
         // Ours, come back: it takes the place of the one shown while it was on its way.
         const std::string& txn = e["unsigned"]["transaction_id"].str();
-        if (!txn.empty()) for (auto& mine : room.messages) if (mine.id.empty() && mine.txn == txn) { m.txn = txn; mine = std::move(m); return; }
+        for (auto& mine : room.messages) if (mine.local && (mine.id == m.id || (mine.id.empty() && !txn.empty() && mine.txn == txn))) {
+            // (What we wrote is known here whether or not its copy can be opened: it isn't traded for one that can't be read.)
+            if (m.kind == Message::Encrypted) { mine.id = m.id; return; }
+            m.txn = mine.txn; mine = std::move(m); return;
+        }
         if (at_end) {
             // (Before any of ours still on their way, which stay last.)
             auto at = room.messages.end();
