@@ -68,6 +68,8 @@ public:
     bool take(std::string_view body) {
         json::Value j;
         if (!json::read(body, j) || j["next_batch"].str().empty()) return false;
+        fresh.clear();
+        const bool first = since.empty();
         // Which rooms are for talking with one person (account data m.direct: user -> rooms).
         for (const json::Value& e : j["account_data"]["events"].items)
             if (e["type"].str() == "m.direct") {
@@ -88,9 +90,18 @@ public:
             // (A gap: what we held doesn't join on to what's new, so it goes, and older ones are asked for again.)
             if (tl["limited"].truth()) { room.messages.clear(); room.earlier.clear(); }
             if (room.earlier.empty() && room.messages.empty()) room.earlier = tl["prev_batch"].str();
-            for (const json::Value& e : tl["events"].items) event(room, e, true);
+            std::vector<std::string> came;
+            for (const json::Value& e : tl["events"].items) {
+                if (!first && !e["event_id"].str().empty() && !find(room, e["event_id"].str())) came.push_back(e["event_id"].str());
+                event(room, e, true);
+            }
             if (r["unread_notifications"].has("notification_count")) room.unread = r["unread_notifications"]["notification_count"].integer();
             if (r["unread_notifications"].has("highlight_count")) room.mentions = r["unread_notifications"]["highlight_count"].integer();
+            // What's worth telling the person of: others' messages that came just now, unless the server
+            // counts none of this room's as unread (the room is muted, or was read somewhere else).
+            if (!(r["unread_notifications"].has("notification_count") && room.unread == 0))
+                for (const std::string& id : came)
+                    if (const Message* m = find(room, id); m && m->from != me && m->kind != Message::Change && !m->removed) fresh.emplace_back(room.id, *m);
         }
         for (const auto& [id, r] : j["rooms"]["invite"].members) {
             Room& room = rooms[id];
@@ -118,6 +129,9 @@ public:
     }
 
     // Ours, shown at once while it's on its way; the answer to its request gives its ID (sent()), or it failed().
+    // After a take: the messages it brought that the person hasn't seen (room ID, message). None from the first, which brings what was already there.
+    std::vector<std::pair<std::string, Message>> fresh;
+
     void sending(const std::string& room_id, const std::string& txn, const std::string& text, int64_t now_ms) {
         const auto it = rooms.find(room_id);
         if (it == rooms.end()) return;

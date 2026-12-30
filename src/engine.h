@@ -18,6 +18,7 @@ struct Shown {
     enum State { Connecting, Live, Waiting, SignedOut, Refused } state = Connecting;
     std::shared_ptr<const matrix::Rooms> rooms;
     std::string detail;         // Waiting, Refused: why, in words for the person
+    std::vector<std::pair<std::string, matrix::Message>> fresh;     // others' messages that came just now: told of once
 };
 
 class Engine {
@@ -188,6 +189,8 @@ private:
             if (s->stop->load()) return;
             shown.state = s->state;
             shown.detail = s->detail;
+            shown.fresh = std::move(s->rooms.fresh);
+            s->rooms.fresh.clear();
             shown.rooms = std::make_shared<const matrix::Rooms>(s->rooms);
         }
         s->tell(std::move(shown));

@@ -12,6 +12,10 @@
 #include <xkit/toast.h>
 #include <xkit/translator.h>
 #include <xkit/widget.h>
+#include <xkit/xbus_client.h>
+
+#include "shared/personal_data.h"
+#include "shared/protocol.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -20,9 +24,12 @@
 #include <cerrno>
 #include <iostream>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 using namespace fbx::xkit;
+using namespace fbx::shared;
+namespace per = fbx::shared::personal;
 
 namespace {
 
@@ -144,8 +151,12 @@ public:
         XApplication::setOnFrame([this] { frame(); });
         return root_;
     }
-    void start() {
+    // `open`: what the app was started to show ("chat:<room>": a notification of its own was clicked while it wasn't running).
+    void start(const std::string& open) {
         XApplication::setTitle(tr("Chat"));
+        XApplication::setOnShown([this](bool shown) { in_view_ = shown; });
+        XApplication::setOnOpen([this](const std::string& what) { openFrom(what); });
+        openFrom(open);
         if (kept_) begin();
     }
 
@@ -170,6 +181,8 @@ private:
     // The open room's pictures, by their address: fetched and made into pixels once.
     struct Picture { bool ready = false, failed = false; std::shared_ptr<const std::vector<uint8_t>> rgba; uint32_t w = 0, h = 0; };
     std::map<std::string, Picture> pictures_;
+    bool in_view_ = true;                               // the window isn't hidden behind another tab of its group
+    std::string to_open_;                               // a room asked for before the rooms are known
     int to_bottom_ = 0;                                  // frames until the last message is brought into view
     std::string drawn_room_;
 
@@ -295,9 +308,42 @@ private:
         status_->setText(shown.state == chat::Shown::Live ? "" : shown.state == chat::Shown::Connecting ? tr("Connecting…")
                          : shown.state == chat::Shown::Refused ? (shown.detail.empty() ? tr("The desktop didn't allow Chat to reach that server.") : shown.detail)
                          : shown.detail.empty() ? tr("Not connected. Trying again…") : trf("Not connected: {0} Trying again…", {shown.detail}));
+        if (!to_open_.empty() && shown.rooms && shown.rooms->rooms.count(to_open_)) { open_ = to_open_; to_open_.clear(); }
+        notify(shown);
         drawRooms();
         drawRight();
         XApplication::requestFrame();
+    }
+    void openFrom(const std::string& what) {
+        if (what.compare(0, 5, "chat:") != 0 || what.size() == 5) return;
+        to_open_ = what.substr(5);
+        if (shown_.rooms && shown_.rooms->rooms.count(to_open_) && rooms_col_) { open_ = to_open_; to_open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); }
+    }
+    // Others' messages that came just now, but those of the room that's open in front of the person. Many at once are told of as one.
+    void notify(const chat::Shown& shown) {
+        auto* bus = XApplication::getBus();
+        if (!bus || !shown.rooms) return;
+        std::vector<const std::pair<std::string, chat::matrix::Message>*> tell;
+        for (const auto& f : shown.fresh) if (!(in_view_ && f.first == open_) && shown.rooms->rooms.count(f.first)) tell.push_back(&f);
+        if (tell.empty()) return;
+        const bool many = tell.size() > 3;
+        for (size_t i = 0; i < (many ? 1 : tell.size()); ++i) {
+            const chat::matrix::Room& r = shown.rooms->rooms.at(tell[i]->first);
+            const std::string who = r.person(tell[i]->second.from), where = titleOf(r);
+            NotificationPayload p{};
+            per::put(p.app_name_, tr("Chat"));
+            per::put(p.title_, many ? trf("{0} new chat messages", {std::to_string(tell.size())}) : who == where ? who : trf("{0} in {1}", {who, where}));
+            per::put(p.message_, many ? trf("From {0} and others", {who}) : line(r, tell[i]->second));
+            const std::string opens = "chat:" + tell[i]->first;
+            bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::Post), {reinterpret_cast<const uint8_t*>(&p), sizeof(p)},
+                      [bus, opens](const XBusMessage& m) {
+                NotificationOpens o{};
+                std::memcpy(&o.id_, m.payload_, sizeof(o.id_));
+                if (opens.size() >= sizeof(o.what_)) return;       // (a room's name too long to be passed on: clicking brings Chat to the front, no more)
+                per::put(o.what_, opens);
+                if (o.id_) bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::SetOpens), {reinterpret_cast<const uint8_t*>(&o), sizeof(o)}, nullptr);
+            });
+        }
     }
     [[nodiscard]] const chat::matrix::Room* room() const {
         if (!shown_.rooms) return nullptr;
@@ -515,12 +561,14 @@ private:
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string open;
+    for (int i = 1; i + 1 < argc; ++i) if (std::string_view(argv[i]) == "--open") open = argv[i + 1];
     chat::prepareHttp();
     ::tzset();
     chat::openStore();
     fbx::theAside().ready();
     const char* sock = std::getenv("XBUS_SOCKET");
     static App app;
-    return XApplication::Run(app.build(), sock && *sock ? sock : "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [](XBusClient&) { app.start(); });
+    return XApplication::Run(app.build(), sock && *sock ? sock : "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [open](XBusClient&) { app.start(open); });
 }

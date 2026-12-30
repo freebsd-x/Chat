@@ -326,6 +326,34 @@ TEST(Files, AreReadFromARoomsMessages) {
     EXPECT_TRUE(rooms.rooms["!r:example.org"].messages.back().failed);
 }
 
+TEST(Rooms, SayWhatCameJustNow) {
+    Rooms rooms;
+    rooms.me = "@anna:example.org";
+    const auto msg = [](const char* id, const char* from, const char* body) {
+        return std::string(R"({"type": "m.room.message", "event_id": ")") + id + R"(", "sender": ")" + from + R"(", "origin_server_ts": 5, "content": {"msgtype": "m.text", "body": ")" + body + R"("}})";
+    };
+    const auto sync = [](const char* batch, const std::string& events, const char* counts = "") {
+        return std::string(R"({"next_batch": ")") + batch + R"(", "rooms": {"join": {"!r:example.org": {"timeline": {"events": [)" + events + "]}" + counts + "}}}}";
+    };
+    // What was there already when the app started isn't news.
+    ASSERT_TRUE(rooms.take(sync("s1", msg("$a", "@bob:example.org", "old"), R"(, "unread_notifications": {"notification_count": 1})")));
+    EXPECT_TRUE(rooms.fresh.empty());
+    // Others' messages are; ours, and what's been seen before, aren't.
+    ASSERT_TRUE(rooms.take(sync("s2", msg("$a", "@bob:example.org", "old") + "," + msg("$b", "@bob:example.org", "new") + "," + msg("$c", "@anna:example.org", "mine"),
+                                R"(, "unread_notifications": {"notification_count": 2})")));
+    ASSERT_EQ(rooms.fresh.size(), 1u);
+    EXPECT_EQ(rooms.fresh[0].first, "!r:example.org");
+    EXPECT_EQ(rooms.fresh[0].second.text, "new");
+    // A server that doesn't count says nothing against it.
+    ASSERT_TRUE(rooms.take(sync("s3", msg("$d", "@bob:example.org", "more"))));
+    EXPECT_EQ(rooms.fresh.size(), 1u);
+    // A room the server counts nothing unread in (muted, or read on a phone) stays quiet; so does somebody joining.
+    ASSERT_TRUE(rooms.take(sync("s4", msg("$e", "@bob:example.org", "quiet"), R"(, "unread_notifications": {"notification_count": 0})")));
+    EXPECT_TRUE(rooms.fresh.empty());
+    ASSERT_TRUE(rooms.take(sync("s5", R"({"type": "m.room.member", "event_id": "$j", "sender": "@carl:example.org", "state_key": "@carl:example.org", "origin_server_ts": 6, "content": {"membership": "join"}})")));
+    EXPECT_TRUE(rooms.fresh.empty());
+}
+
 // ── The account's steps, with a made-up server in place of the network ────────────────────
 #include "../src/account.h"
 
