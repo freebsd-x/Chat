@@ -257,3 +257,136 @@ TEST(Rooms, GoOnFromLaterSyncs) {
     EXPECT_FALSE(r.take("<html>"));
     EXPECT_EQ(r.since, "s4");
 }
+
+// ── The account's steps, with a made-up server in place of the network ────────────────────
+#include "../src/account.h"
+
+namespace {
+struct Asked { std::string host; int port; std::string method, path, body, token; };
+struct FakeServer {
+    std::vector<Asked> asked;
+    std::function<chat::HttpResult(const Asked&)> answer;
+    chat::Transport transport() {
+        return [this](const chat::Server& s, const Request& r, const std::string& token) {
+            asked.push_back({s.host, s.port, r.method, r.path, r.body, r.with_token ? token : ""});
+            return answer(asked.back());
+        };
+    }
+};
+chat::HttpResult http(long status, std::string body) { chat::HttpResult r; r.status = status; r.body = std::move(body); return r; }
+}  // namespace
+
+TEST(Account, ATypedServerIsAnAddressOrNothing) {
+    const auto s = chat::serverFrom(" https://matrix.example.org/ ");
+    ASSERT_TRUE(s);
+    EXPECT_EQ(s->host, "matrix.example.org");
+    EXPECT_EQ(s->port, 443);
+    EXPECT_EQ(s->text(), "https://matrix.example.org");
+    EXPECT_EQ(chat::serverFrom("example.org:8448")->text(), "https://example.org:8448");
+    EXPECT_EQ(chat::serverFrom("http://localhost:8008")->text(), "http://localhost:8008");
+    for (const char* bad : {"", "http://example.org", "https://", "example.org:0", "example.org:99999", "example.org:80a", "user@example.org", "example.org/path", "a b.org", "example.org?x", "https://x\\y"})
+        EXPECT_FALSE(chat::serverFrom(bad)) << bad;
+}
+
+TEST(Account, SignsInWhereTheNameSaysItsServerIs) {
+    FakeServer f;
+    f.answer = [](const Asked& a) {
+        if (a.host == "example.org" && a.path == "/.well-known/matrix/client") return http(200, R"({"m.homeserver": {"base_url": "https://matrix.example.org"}})");
+        if (a.host != "matrix.example.org") return http(404, "");
+        if (a.method == "GET" && a.path == "/_matrix/client/v3/login") return http(200, R"({"flows": [{"type": "m.login.password"}]})");
+        if (a.method == "POST" && a.path == "/_matrix/client/v3/login") return http(200, R"({"user_id": "@anna:example.org", "access_token": "tok", "device_id": "D"})");
+        return http(404, "");
+    };
+    const chat::SignedIn in = chat::signIn(f.transport(), "", "@anna:example.org", "secret", "FreeBSD-X");
+    ASSERT_EQ(in.why, chat::SignedIn::Ok);
+    EXPECT_EQ(in.kept.server.host, "matrix.example.org");
+    EXPECT_EQ(in.kept.session.token, "tok");
+    ASSERT_EQ(f.asked.size(), 3u);
+    EXPECT_EQ(f.asked[2].token, "") << "no token goes with signing in";
+    json::Value b;
+    ASSERT_TRUE(json::read(f.asked[2].body, b));
+    EXPECT_EQ(b["identifier"]["user"].str(), "@anna:example.org");
+    // Kept, and read back as it was; a changed file can't name a server typing couldn't.
+    const auto back = chat::Kept::from(in.kept.text());
+    ASSERT_TRUE(back);
+    EXPECT_EQ(back->server.text(), "https://matrix.example.org");
+    EXPECT_EQ(back->session.user_id, "@anna:example.org");
+    EXPECT_FALSE(chat::Kept::from(R"({"host": "example.org", "port": 80, "https": false, "user_id": "@a:b", "token": "t"})"));
+    EXPECT_FALSE(chat::Kept::from(R"({"host": "evil.org/x", "port": 443, "https": true, "user_id": "@a:b", "token": "t"})"));
+    EXPECT_FALSE(chat::Kept::from("{}"));
+}
+
+TEST(Account, SaysWhySigningInFailed) {
+    const auto with = [](std::function<chat::HttpResult(const Asked&)> answer, const char* server = "example.org", const char* user = "anna") {
+        FakeServer f;
+        f.answer = std::move(answer);
+        return chat::signIn(f.transport(), server, user, "pw", "FreeBSD-X");
+    };
+    const auto flows = [](const Asked& a) { return a.method == "GET" && a.path == "/_matrix/client/v3/login"; };
+    EXPECT_EQ(with([](const Asked&) { return http(200, "x"); }, "not a server").why, chat::SignedIn::BadServer);
+    EXPECT_EQ(with([](const Asked&) { chat::HttpResult r; r.error = "no route"; return r; }).why, chat::SignedIn::NoAnswer);
+    EXPECT_EQ(with([](const Asked&) { chat::HttpResult r; r.refused = true; return r; }).why, chat::SignedIn::Refused);
+    EXPECT_EQ(with([](const Asked&) { return http(200, "<html>a web site</html>"); }).why, chat::SignedIn::NotMatrix);
+    EXPECT_EQ(with([&](const Asked& a) { return flows(a) ? http(200, R"({"flows": [{"type": "m.login.sso"}]})") : http(404, ""); }).why, chat::SignedIn::NoPasswords);
+    EXPECT_EQ(with([&](const Asked& a) { return flows(a) ? http(200, R"({"flows": [{"type": "m.login.password"}]})") : a.method == "POST" ? http(403, R"({"errcode": "M_FORBIDDEN", "error": "Invalid username or password"})") : http(404, ""); }).why,
+              chat::SignedIn::WrongPassword);
+    const chat::SignedIn slow = with([&](const Asked& a) { return flows(a) ? http(200, R"({"flows": [{"type": "m.login.password"}]})") : a.method == "POST" ? http(429, R"({"errcode": "M_LIMIT_EXCEEDED", "retry_after_ms": 5000})") : http(404, ""); });
+    EXPECT_EQ(slow.why, chat::SignedIn::TooMany);
+    EXPECT_EQ(slow.wait_ms, 5000);
+    // A .well-known that names something that isn't a server is passed over, and the name itself is asked.
+    FakeServer f;
+    f.answer = [&](const Asked& a) {
+        if (a.path == "/.well-known/matrix/client") return http(200, R"({"m.homeserver": {"base_url": "http://192.168.0.1"}})");
+        return flows(a) ? http(200, R"({"flows": [{"type": "m.login.password"}]})") : http(200, R"({"user_id": "@anna:example.org:8448", "access_token": "t", "device_id": "D"})");
+    };
+    const chat::SignedIn in = chat::signIn(f.transport(), "example.org:8448", "anna", "pw", "x");
+    ASSERT_EQ(in.why, chat::SignedIn::Ok);
+    EXPECT_EQ(in.kept.server.text(), "https://example.org:8448");
+    for (const Asked& a : f.asked) EXPECT_EQ(a.host, "example.org");
+}
+
+TEST(Account, SyncsTurnByTurnAndSends) {
+    FakeServer f;
+    chat::Kept kept;
+    kept.server = *chat::serverFrom("matrix.example.org");
+    kept.session = {"@anna:example.org", "tok", "D", {}};
+    Rooms rooms;
+    rooms.me = kept.session.user_id;
+    int turn = 0;
+    f.answer = [&](const Asked& a) {
+        if (a.method == "PUT") return a.path.find("/send/m.room.message/t1") != std::string::npos ? http(200, R"({"event_id": "$sent"})") : http(500, "");
+        switch (turn++) {
+            case 0: return http(200, R"({"next_batch": "s1", "rooms": {"join": {"!r:example.org": {"timeline": {"events": []}}}}})");
+            case 1: { chat::HttpResult r; r.error = "the cable is out"; return r; }
+            case 2: return http(502, "<html>Bad Gateway</html>");
+            case 3: return http(429, R"({"errcode": "M_LIMIT_EXCEEDED", "retry_after_ms": 1500})");
+            case 4: return http(200, R"({"next_batch": "s2"})");
+            default: return http(401, R"({"errcode": "M_UNKNOWN_TOKEN", "error": "Invalid access token"})");
+        }
+    };
+    const chat::Transport go = f.transport();
+    EXPECT_EQ(chat::syncOnce(go, kept, rooms, 0).what, chat::Turn::Took);
+    EXPECT_EQ(f.asked.back().token, "tok");
+    EXPECT_NE(f.asked.back().path.find("timeout=0"), std::string::npos);
+    chat::Turn t = chat::syncOnce(go, kept, rooms, 0);
+    EXPECT_EQ(t.what, chat::Turn::Retry);
+    EXPECT_EQ(t.wait_ms, 1000);
+    EXPECT_NE(f.asked.back().path.find("since=s1"), std::string::npos);
+    t = chat::syncOnce(go, kept, rooms, 1);
+    EXPECT_EQ(t.wait_ms, 2000);
+    t = chat::syncOnce(go, kept, rooms, 2);
+    EXPECT_EQ(t.wait_ms, 1500) << "the server's own wait";
+    EXPECT_EQ(chat::syncOnce(go, kept, rooms, 3).what, chat::Turn::Took);
+    EXPECT_EQ(rooms.since, "s2");
+    EXPECT_EQ(chat::syncOnce(go, kept, rooms, 0).what, chat::Turn::SignedOut);
+    EXPECT_EQ(chat::patience(0), 0);
+    EXPECT_EQ(chat::patience(5), 16000);
+    EXPECT_EQ(chat::patience(50), 60000);
+
+    rooms.sending("!r:example.org", "t1", "hello", 1);
+    EXPECT_TRUE(chat::sendOne(go, kept, rooms, "!r:example.org", "t1", "hello"));
+    EXPECT_EQ(rooms.rooms["!r:example.org"].messages.back().id, "$sent");
+    rooms.sending("!r:example.org", "t2", "lost", 2);
+    EXPECT_FALSE(chat::sendOne(go, kept, rooms, "!r:example.org", "t2", "lost"));
+    EXPECT_TRUE(rooms.rooms["!r:example.org"].messages.back().failed);
+}
