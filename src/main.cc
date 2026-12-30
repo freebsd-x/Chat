@@ -181,6 +181,10 @@ private:
     // The open room's pictures, by their address: fetched and made into pixels once.
     struct Picture { bool ready = false, failed = false; std::shared_ptr<const std::vector<uint8_t>> rgba; uint32_t w = 0, h = 0; };
     std::map<std::string, Picture> pictures_;
+    // A picture seen large, in the room's place: which message's (its address; "": none), and the picture once it's here.
+    chat::matrix::Message large_of_;
+    Picture large_;
+    uint64_t large_asked_ = 0;
     bool starting_ = false;                             // the form for beginning a talk is in the room's place
     std::shared_ptr<TextInputWidget> whom_;
     std::shared_ptr<TextWidget> whom_wrong_;
@@ -269,7 +273,7 @@ private:
         status_ = label(tr("Connecting…"), TextRole::Caption, ThemeRole::TextSecondary);
         rooms_col_ = column({}, space::xs);
         rooms_col_->setArrowKeys(true);
-        auto begin = button(tr("Start a chat…"), ThemeRole::SurfaceRaised, [this] { starting_ = true; open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); });
+        auto begin = button(tr("Start a chat…"), ThemeRole::SurfaceRaised, [this] { starting_ = true; closeLarge(); open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); });
         auto left = column({row({wide(me), out}), begin, status_, wide(std::make_shared<ScrollViewWidget>(rooms_col_))}, space::s);
         left->setFixedSize(280.0f * textScale(), 0.0f);
         left->setPadding(space::m);
@@ -317,6 +321,7 @@ private:
         (void)chat::storeRemove("account");
         // (The device is signed out: its keys open nothing that comes after, and the next sign-in is another device.)
         (void)chat::storeRemove("keys");
+        closeLarge();
         kept_.reset();
         showSignIn(why);
     }
@@ -418,7 +423,7 @@ private:
             std::string under = r->is_invite ? tr("Invitation") : r->messages.empty() ? "" : line(*r, r->messages.back());
             if (const size_t nl = under.find('\n'); nl != std::string::npos) under.resize(nl);
             auto b = std::make_shared<ButtonWidget>(column({row(std::move(top)), label(under, TextRole::Caption, ThemeRole::TextSecondary)}, space::xs),
-                                                    [this, id = r->id] { open_ = id; starting_ = false; to_open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); });
+                                                    [this, id = r->id] { open_ = id; closeLarge(); starting_ = false; to_open_.clear(); drawRooms(); drawRight(); XApplication::requestFrame(); });
             b->setKey(r->id);
             b->setChosen(here);
             if (here) b->setBackgroundColor(ThemeRole::AccentSubtle); else b->setBackgroundColor(kTransparent);
@@ -431,6 +436,56 @@ private:
 
     // ── The open room ───────────────────────────────────────────────────────────────────
     // Beginning a talk: who with, or which room, is typed where the room would be.
+    // A picture seen large: fetched whole (among the messages it's a small one), as large as the room's place lets it be.
+    void seeLarge(const chat::matrix::Message& of) {
+        large_of_ = of;
+        large_ = {};
+        const uint64_t asked = ++large_asked_;
+        engine_.fetch(chat::matrix::filePath(of.address), chat::matrix::filePath(of.address, true), [this, view = view_, asked, of](bool ok, std::string bytes) {
+            Picture got;
+            if (ok) {
+                auto opened = chat::secureOpened(of, std::move(bytes));
+                ok = opened.has_value();
+                if (ok) bytes = std::move(*opened); else bytes.clear();
+            }
+            auto rgba = std::make_shared<std::vector<uint8_t>>();
+            got.ready = ok && pixelsOf(bytes, of.text, 2048, *rgba, got.w, got.h);
+            got.failed = !got.ready;
+            got.rgba = std::move(rgba);
+            XApplication::post([this, view, asked, got = std::move(got)] {
+                if (view != view_ || asked != large_asked_ || large_of_.address.empty()) return;
+                large_ = got;
+                drawRight();
+                XApplication::requestFrame();
+            });
+        });
+        drawRight();
+        XApplication::requestFrame();
+    }
+    void closeLarge() { large_of_ = {}; large_ = {}; ++large_asked_; }
+    void drawLarge() {
+        drawn_room_.clear();
+        messages_.reset();
+        right_->clearChildren();
+        auto back = button(tr("Back"), ThemeRole::SurfaceRaised, [this] { closeLarge(); to_bottom_ = 2; drawRight(); XApplication::requestFrame(); });
+        Widgets top{back, words(large_of_.text)};
+        top.push_back(button(tr("Save…"), ThemeRole::SurfaceRaised, [this, of = large_of_, name = safeName(large_of_.text)] { save(of, name); }));
+        right_->addChild(row(std::move(top)));
+        if (large_.ready) {
+            // (Within the room's place as it is now; never larger than the picture is.)
+            int win_w = 0, win_h = 0;
+            XApplication::windowSize(win_w, win_h);
+            // (The window less the list of rooms beside it and the line above the picture.)
+            const float room_w = std::max(200.0f, static_cast<float>(win_w) - 320.0f * textScale()), room_h = std::max(150.0f, static_cast<float>(win_h) - 140.0f * textScale());
+            const float fit = std::min({1.0f, room_w / static_cast<float>(large_.w), room_h / static_cast<float>(large_.h)});
+            auto image = std::make_shared<ImageWidget>(*large_.rgba, large_.w, large_.h);
+            image->setFixedSize(std::max(1.0f, static_cast<float>(large_.w) * fit), std::max(1.0f, static_cast<float>(large_.h) * fit));
+            image->setAccessibilityLabel(trf("Picture: {0}", {large_of_.text}));
+            right_->addChild(row({image}));
+        } else {
+            right_->addChild(words(large_.failed ? tr("The picture couldn't be shown.") : tr("One moment…"), ThemeRole::TextSecondary));
+        }
+    }
     void drawStart() {
         if (drawn_room_ == "\x01start") return;       // (as it was: what's being typed stays)
         drawn_room_ = "\x01start";
@@ -475,6 +530,7 @@ private:
     }
     void drawRight() {
         if (starting_) { drawStart(); return; }
+        if (!large_of_.address.empty()) { drawLarge(); return; }
         const chat::matrix::Room* r = room();
         if (!r) {
             drawn_room_.clear();
@@ -586,6 +642,7 @@ private:
         if (m.size > 0) about += "  ·  " + sizeText(m.size);
         Widgets line{words(about)};
         if (!m.address.empty()) line.push_back(button(tr("Save…"), ThemeRole::SurfaceRaised, [this, of = m, name = safeName(m.text)] { save(of, name); }));
+        if (m.kind == M::Picture && !m.address.empty()) line.push_back(button(tr("View"), ThemeRole::SurfaceRaised, [this, of = m] { seeLarge(of); }));
         parts.push_back(row(std::move(line)));
         return column(std::move(parts), space::xs);
     }
