@@ -1,0 +1,167 @@
+#pragma once
+// The Matrix client-server API (v3), the part a chat app needs: what to ask a homeserver,
+// and what its answers say. Nothing here touches the network: a Request is handed to
+// whoever does (the desktop's Fetch service), and the answer's text is given back to be read.
+// Written from the Matrix specification (spec.matrix.org, Client-Server API). MIT.
+
+#include "json.h"
+
+#include <map>
+#include <optional>
+
+namespace chat::matrix {
+
+struct Request {
+    std::string method = "GET";
+    std::string path;           // from the homeserver's base address, query included
+    std::string body;           // JSON, or nothing
+    bool with_token = true;     // sent with "Authorization: Bearer <access token>"
+    int wait_ms = 0;            // how long the server may hold it before answering (sync)
+};
+
+// A part of a path or a query's value, with everything but letters, digits and -._~ escaped.
+inline std::string escaped(std::string_view s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (const char ch : s) {
+        const auto c = static_cast<uint8_t>(ch);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') out += ch;
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+
+// "@anna:example.org" -> "example.org" (and "example.org:8448" keeps its port). Nothing if it isn't an ID of that kind.
+inline std::string serverOf(std::string_view id) {
+    const size_t colon = id.find(':');
+    if (id.size() < 4 || (id[0] != '@' && id[0] != '!' && id[0] != '#') || colon == std::string_view::npos || colon < 2 || colon + 1 >= id.size()) return {};
+    return std::string(id.substr(colon + 1));
+}
+
+// What's typed at sign-in, to a user ID: "anna" with the server typed beside it, or "@anna:example.org" whole.
+inline std::string userId(std::string_view typed, std::string_view server) {
+    while (!typed.empty() && typed.front() == ' ') typed.remove_prefix(1);
+    while (!typed.empty() && typed.back() == ' ') typed.remove_suffix(1);
+    if (typed.empty()) return {};
+    if (typed.front() == '@' && typed.find(':') != std::string_view::npos) return std::string(typed);
+    if (typed.front() == '@') typed.remove_prefix(1);
+    if (server.empty() || typed.empty()) return {};
+    return "@" + std::string(typed) + ":" + std::string(server);
+}
+
+namespace ask {
+// Where a server name's homeserver really is (https://<server name>/.well-known/matrix/client): asked of the name itself.
+inline Request wellKnown() { return {"GET", "/.well-known/matrix/client", "", false, 0}; }
+inline Request versions() { return {"GET", "/_matrix/client/versions", "", false, 0}; }
+inline Request loginFlows() { return {"GET", "/_matrix/client/v3/login", "", false, 0}; }
+inline Request login(const std::string& user_id, const std::string& password, const std::string& device_name) {
+    json::Value id = json::Value::object();
+    id.set("type", json::Value::of("m.id.user")).set("user", json::Value::of(user_id));
+    json::Value b = json::Value::object();
+    b.set("type", json::Value::of("m.login.password")).set("identifier", std::move(id)).set("password", json::Value::of(password))
+     .set("initial_device_display_name", json::Value::of(device_name));
+    return {"POST", "/_matrix/client/v3/login", json::text(b), false, 0};
+}
+inline Request logout() { return {"POST", "/_matrix/client/v3/logout", "{}", true, 0}; }
+inline Request whoAmI() { return {"GET", "/_matrix/client/v3/account/whoami", "", true, 0}; }
+// What's new since `since` ("" the first time: everything, the last 30 messages of each room).
+// The server holds the answer up to `wait_ms` if there's nothing.
+inline Request sync(const std::string& since, int wait_ms) {
+    // Members are sent only as they're needed to show who wrote what (lazy loading).
+    static const char* filter = R"({"room":{"timeline":{"limit":30},"state":{"lazy_load_members":true}},"presence":{"types":[]}})";
+    std::string path = "/_matrix/client/v3/sync?filter=" + escaped(filter) + "&timeout=" + std::to_string(since.empty() ? 0 : wait_ms);
+    if (!since.empty()) path += "&since=" + escaped(since);
+    return {"GET", path, "", true, since.empty() ? 0 : wait_ms};
+}
+// Messages before `from` (a room's prev_batch), the newest first.
+inline Request earlier(const std::string& room, const std::string& from, int limit = 30) {
+    return {"GET", "/_matrix/client/v3/rooms/" + escaped(room) + "/messages?dir=b&limit=" + std::to_string(limit) + "&from=" + escaped(from), "", true, 0};
+}
+// `txn`: a name of our own for this message, new for each (sent again with the same one, it's the same message).
+inline Request sendText(const std::string& room, const std::string& txn, const std::string& text) {
+    json::Value b = json::Value::object();
+    b.set("msgtype", json::Value::of("m.text")).set("body", json::Value::of(text));
+    return {"PUT", "/_matrix/client/v3/rooms/" + escaped(room) + "/send/m.room.message/" + escaped(txn), json::text(b), true, 0};
+}
+inline Request read(const std::string& room, const std::string& event) {
+    json::Value b = json::Value::object();
+    b.set("m.fully_read", json::Value::of(event)).set("m.read", json::Value::of(event));
+    return {"POST", "/_matrix/client/v3/rooms/" + escaped(room) + "/read_markers", json::text(b), true, 0};
+}
+inline Request typing(const std::string& room, const std::string& me, bool on) {
+    json::Value b = json::Value::object();
+    b.set("typing", json::Value::of(on));
+    if (on) b.set("timeout", json::Value::of(int64_t{20000}));
+    return {"PUT", "/_matrix/client/v3/rooms/" + escaped(room) + "/typing/" + escaped(me), json::text(b), true, 0};
+}
+inline Request join(const std::string& room_or_alias) { return {"POST", "/_matrix/client/v3/join/" + escaped(room_or_alias), "{}", true, 0}; }
+inline Request leave(const std::string& room) { return {"POST", "/_matrix/client/v3/rooms/" + escaped(room) + "/leave", "{}", true, 0}; }
+// A room with one other person in it, for talking with them alone.
+inline Request direct(const std::string& other) {
+    json::Value b = json::Value::object();
+    b.set("preset", json::Value::of("trusted_private_chat")).set("is_direct", json::Value::of(true)).set("invite", json::Value::array().add(json::Value::of(other)));
+    return {"POST", "/_matrix/client/v3/createRoom", json::text(b), true, 0};
+}
+}  // namespace ask
+
+// "mxc://example.org/abc" -> the path its picture is fetched from (with the token), made no
+// larger than w by h; nothing if it isn't such an address.
+inline std::string picturePath(std::string_view mxc, int w, int h) {
+    if (mxc.substr(0, 6) != "mxc://") return {};
+    const std::string_view rest = mxc.substr(6);
+    const size_t slash = rest.find('/');
+    if (slash == std::string_view::npos || slash == 0 || slash + 1 >= rest.size() || rest.find('/', slash + 1) != std::string_view::npos) return {};
+    return "/_matrix/client/v1/media/thumbnail/" + escaped(rest.substr(0, slash)) + "/" + escaped(rest.substr(slash + 1)) + "?width=" + std::to_string(w) + "&height=" + std::to_string(h) + "&method=scale";
+}
+
+// ── What the answers say ────────────────────────────────────────────────────────────────
+
+struct Failure {
+    std::string code;           // "M_FORBIDDEN", "M_UNKNOWN_TOKEN", "M_LIMIT_EXCEEDED", ...; "" if the answer wasn't Matrix's
+    std::string words;          // the server's own, for a log: not shown as they are
+    int64_t retry_ms = 0;       // M_LIMIT_EXCEEDED: how long to wait
+    bool signed_out = false;    // M_UNKNOWN_TOKEN: the session is over (soft: the same device may sign in again)
+};
+inline Failure failure(std::string_view body) {
+    Failure f;
+    json::Value j;
+    if (!json::read(body, j) || !j.isObject()) return f;
+    f.code = j["errcode"].str();
+    f.words = j["error"].str();
+    f.retry_ms = j["retry_after_ms"].integer();
+    f.signed_out = f.code == "M_UNKNOWN_TOKEN";
+    return f;
+}
+
+// The base address a .well-known answer names ("https://matrix.example.org", no / at its end), or nothing.
+inline std::string baseFrom(std::string_view well_known) {
+    json::Value j;
+    if (!json::read(well_known, j)) return {};
+    std::string base = j["m.homeserver"]["base_url"].str();
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    if (base.rfind("https://", 0) != 0 || base.size() < 12 || base.find_first_of(" \t\r\n\"<>\\?#@", 8) != std::string::npos) return {};
+    return base;
+}
+inline bool takesPasswords(std::string_view flows) {
+    json::Value j;
+    if (!json::read(flows, j)) return false;
+    for (const json::Value& f : j["flows"].items) if (f["type"].str() == "m.login.password") return true;
+    return false;
+}
+
+struct Session {
+    std::string user_id, token, device_id;
+    std::string base;           // if the answer names another address to go on with; else ""
+};
+inline std::optional<Session> session(std::string_view body) {
+    json::Value j;
+    if (!json::read(body, j)) return std::nullopt;
+    Session s{j["user_id"].str(), j["access_token"].str(), j["device_id"].str(), {}};
+    if (s.user_id.empty() || s.token.empty()) return std::nullopt;
+    json::Value wk = json::Value::object();
+    wk.set("m.homeserver", j["well_known"]["m.homeserver"]);
+    s.base = baseFrom(json::text(wk));
+    return s;
+}
+
+}  // namespace chat::matrix
