@@ -93,10 +93,9 @@ struct Turn {
 // How long to wait after `failures` turns in a row that didn't work: 1 s, 2, 4 ... a minute at most.
 inline int64_t patience(int failures) { return failures <= 0 ? 0 : 1000ll << std::min(failures - 1, 6) > 60000 ? 60000 : 1000ll << std::min(failures - 1, 6); }
 
-// One turn of the sync: what's new since the last is asked for (the server may hold the answer `hold_ms`) and taken into `rooms`.
-inline Turn syncOnce(const Transport& go, const Kept& kept, matrix::Rooms& rooms, int failures_before, int hold_ms = 30000) {
+// What a sync request's answer means, taken into `rooms` if it's one.
+inline Turn afterSync(const HttpResult& r, matrix::Rooms& rooms, int failures_before) {
     Turn t;
-    const HttpResult r = go(kept.server, matrix::ask::sync(rooms.since, hold_ms), kept.session.token);
     if (r.refused) { t.what = Turn::Refused; t.detail = r.error; return t; }
     if (r.ok() && rooms.take(r.body)) { t.what = Turn::Took; return t; }
     t.wait_ms = patience(failures_before + 1);
@@ -106,6 +105,10 @@ inline Turn syncOnce(const Transport& go, const Kept& kept, matrix::Rooms& rooms
     if (f.signed_out || f.code == "M_MISSING_TOKEN") { t.what = Turn::SignedOut; t.wait_ms = 0; }
     else if (f.code == "M_LIMIT_EXCEEDED" && f.retry_ms > 0) t.wait_ms = std::min<int64_t>(f.retry_ms, 60000);
     return t;
+}
+// One turn of the sync: what's new since the last is asked for (the server may hold the answer `hold_ms`) and taken into `rooms`.
+inline Turn syncOnce(const Transport& go, const Kept& kept, matrix::Rooms& rooms, int failures_before, int hold_ms = 30000) {
+    return afterSync(go(kept.server, matrix::ask::sync(rooms.since, hold_ms), kept.session.token), rooms, failures_before);
 }
 
 // A message of ours, already shown by rooms.sending(): sent, and marked as it went. False: it failed (and is marked so).

@@ -1,0 +1,385 @@
+// Chat: a Matrix client. Sign-in; then the rooms on the left and the open room's messages on
+// the right, with a line to write in. The account's work (engine.h) is on threads of its own.
+
+#include "engine.h"
+#include "store.h"
+
+#include <xkit/application.h>
+#include <xkit/clock_text.h>
+#include <xkit/theme.h>
+#include <xkit/toast.h>
+#include <xkit/translator.h>
+#include <xkit/widget.h>
+
+#include <cstdlib>
+#include <ctime>
+
+using namespace fbx::xkit;
+
+namespace {
+
+using Widgets = std::vector<std::shared_ptr<Widget>>;
+
+// Colours are the theme's roles (docs/DESIGN.md); sizes its text roles and spaces.
+std::shared_ptr<TextWidget> label(const std::string& text, TextRole role, ThemeRole colour) {
+    auto t = std::make_shared<TextWidget>(text, textSize(role));
+    t->setTextRole(role);
+    t->setColor(colour);
+    return t;
+}
+std::shared_ptr<TextWidget> words(const std::string& text, ThemeRole colour = ThemeRole::Text) {
+    auto t = label(text, TextRole::Body, colour);
+    t->setWrap(true);
+    return t;
+}
+std::shared_ptr<ButtonWidget> button(const std::string& text, ThemeRole fill, std::function<void()> done) {
+    auto t = label(text, TextRole::Body, fill == ThemeRole::AccentFill ? ThemeRole::OnAccent : fill == ThemeRole::DangerFill ? ThemeRole::OnDanger : ThemeRole::Text);
+    auto b = std::make_shared<ButtonWidget>(t, std::move(done));
+    b->setBackgroundColor(fill);
+    b->setBorderRadius(radius::control);
+    b->setPadding(space::s);
+    return b;
+}
+std::shared_ptr<FlexRow> row(Widgets w, float gap = space::s) {
+    auto r = std::make_shared<FlexRow>(std::move(w));
+    r->setGap(gap);
+    r->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    return r;
+}
+std::shared_ptr<FlexColumn> column(Widgets w, float gap = 0.0f) {
+    auto c = std::make_shared<FlexColumn>(std::move(w));
+    c->setGap(gap);
+    c->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+    return c;
+}
+template <typename W>
+std::shared_ptr<W> wide(std::shared_ptr<W> w) {
+    w->setFlexGrow(1.0f);
+    return w;
+}
+std::shared_ptr<TextInputWidget> field(const char* name, const char* hint, bool secret) {
+    auto in = std::make_shared<TextInputWidget>();
+    in->setPlaceholder(tr(hint));
+    in->setFontSize(textSize(TextRole::Body));
+    in->setFixedSize(0.0f, space::xxl);
+    in->setPadding(space::s);
+    in->setBorderRadius(radius::control);
+    in->setPasswordMode(secret);
+    in->setAccessibilityLabel(tr(name));
+    return in;
+}
+std::string clock(int64_t when_ms) {
+    const std::time_t t = static_cast<std::time_t>(when_ms / 1000);
+    std::tm tm{};
+    ::localtime_r(&t, &tm);
+    return clockText(tm.tm_hour * 60 + tm.tm_min, XApplication::hour12());
+}
+
+class App {
+public:
+    std::shared_ptr<Widget> build() {
+        root_ = column({});
+        root_->setBackgroundColor(ThemeRole::Background);
+        std::string kept;
+        if (chat::storeRead("account", kept)) if (const auto k = chat::Kept::from(kept)) kept_ = *k;
+        if (kept_) showMain(); else showSignIn("");
+        XApplication::setOnFrame([this] { frame(); });
+        return root_;
+    }
+    void start() {
+        XApplication::setTitle(tr("Chat"));
+        if (kept_) begin();
+    }
+
+private:
+    std::shared_ptr<FlexColumn> root_;
+    std::optional<chat::Kept> kept_;
+    chat::Engine engine_;
+    std::shared_ptr<std::atomic<bool>> giving_up_ = std::make_shared<std::atomic<bool>>(false);     // a sign-in under way
+    uint64_t view_ = 0;                                  // goes up when the account changes: late answers are dropped
+    // Signing in.
+    std::shared_ptr<TextInputWidget> server_, user_, password_;
+    std::shared_ptr<TextWidget> wrong_;
+    std::shared_ptr<ButtonWidget> sign_in_;
+    // The rooms and the open one.
+    chat::Shown shown_;
+    std::string open_;                                   // the open room's ID
+    std::shared_ptr<FlexColumn> rooms_col_, messages_col_, right_;
+    std::shared_ptr<ScrollViewWidget> messages_;
+    std::shared_ptr<TextWidget> status_;
+    std::shared_ptr<TextInputWidget> write_;
+    std::shared_ptr<Widget> last_row_;
+    int to_bottom_ = 0;                                  // frames until the last message is brought into view
+    std::string drawn_room_;
+
+    void set(std::shared_ptr<Widget> screen) {
+        root_->clearChildren();
+        root_->addChild(std::move(screen));
+        XApplication::requestFrame();
+    }
+
+    // ── Signing in ──────────────────────────────────────────────────────────────────────
+    void showSignIn(const std::string& why) {
+        server_ = field("Server", "Server, for example matrix.org", false);
+        user_ = field("Username", "Username", false);
+        password_ = field("Password", "Password", true);
+        server_->setAutofocus(true);
+        const auto go = [this](const std::string&) { signIn(); };
+        server_->setOnSubmit(go);
+        user_->setOnSubmit(go);
+        password_->setOnSubmit(go);
+        wrong_ = words(why, ThemeRole::Danger);
+        sign_in_ = button(tr("Sign in"), ThemeRole::AccentFill, [this] { signIn(); });
+        auto form = column({label(tr("Sign in to Matrix"), TextRole::Title, ThemeRole::Text),
+                            words(tr("Use an account on any Matrix server. The first time, the desktop asks whether Chat may reach that server."), ThemeRole::TextSecondary),
+                            named("Server", server_), named("Username", user_), named("Password", password_), wrong_, row({sign_in_})}, space::m);
+        form->setFixedSize(360.0f * textScale(), 0.0f);
+        auto across = std::make_shared<FlexRow>(Widgets{form});
+        across->setMainAxisAlignment(MainAxisAlignment::Center);
+        auto page = wide(column({across}));
+        page->setPadding(space::xxl);
+        set(page);
+    }
+    // (A field's hint goes when it's typed in: its name stays above it.)
+    static std::shared_ptr<Widget> named(const char* name, const std::shared_ptr<TextInputWidget>& in) {
+        return column({label(tr(name), TextRole::Caption, ThemeRole::TextSecondary), in}, space::xs);
+    }
+    void signIn() {
+        const std::string server = server_->text(), user = user_->text(), password = password_->text();
+        if (user.empty() || password.empty()) { wrong_->setText(tr("Type your username and password.")); XApplication::requestFrame(); return; }
+        wrong_->setText(tr("Signing in…"));
+        sign_in_->setEnabled(false);
+        XApplication::requestFrame();
+        giving_up_ = std::make_shared<std::atomic<bool>>(false);
+        const uint64_t view = ++view_;
+        fbx::aside([this, view, server, user, password, stop = giving_up_] {
+            const chat::Transport go = [stop](const chat::Server& s, const chat::matrix::Request& r, const std::string& token) { return chat::send(s, r, token, *stop); };
+            const chat::SignedIn in = chat::signIn(go, server, user, password, "FreeBSD-X Chat");
+            XApplication::post([this, view, in] {
+                if (view != view_) return;
+                if (in.why != chat::SignedIn::Ok) {
+                    wrong_->setText(whySignInFailed(in));
+                    sign_in_->setEnabled(true);
+                    XApplication::requestFrame();
+                    return;
+                }
+                kept_ = in.kept;
+                if (!chat::storeWrite("account", in.kept.text())) Toast::show("Couldn't keep the account on this computer: you'll be asked to sign in again next time", 6000);
+                showMain();
+                begin();
+            });
+        });
+    }
+    static std::string whySignInFailed(const chat::SignedIn& in) {
+        using S = chat::SignedIn;
+        switch (in.why) {
+            case S::BadServer: return tr("That isn't a server's address. Type a name such as matrix.org.");
+            case S::BadName: return tr("Type your username, or your whole ID such as @anna:matrix.org.");
+            case S::NoAnswer: return in.detail.empty() ? tr("The server isn't answering.") : in.detail;
+            case S::NotMatrix: return tr("That server isn't a Matrix server.");
+            case S::NoPasswords: return tr("That server doesn't take passwords: it signs people in another way, which Chat can't do yet.");
+            case S::WrongPassword: return tr("The username or password isn't right.");
+            case S::TooMany: return tr("Too many tries. Wait a little and try again.");
+            case S::Refused: return in.detail.empty() ? tr("The desktop didn't allow Chat to reach that server.") : in.detail;
+            default: return tr("Signing in didn't work.");
+        }
+    }
+
+    // ── The rooms ───────────────────────────────────────────────────────────────────────
+    void showMain() {
+        auto me = label(kept_->session.user_id, TextRole::Body, ThemeRole::Text);
+        auto out = button(tr("Sign out"), ThemeRole::SurfaceRaised, [this] { signOut(""); });
+        status_ = label(tr("Connecting…"), TextRole::Caption, ThemeRole::TextSecondary);
+        rooms_col_ = column({}, space::xs);
+        rooms_col_->setArrowKeys(true);
+        auto left = column({row({wide(me), out}), status_, wide(std::make_shared<ScrollViewWidget>(rooms_col_))}, space::s);
+        left->setFixedSize(280.0f * textScale(), 0.0f);
+        left->setPadding(space::m);
+        left->setBackgroundColor(ThemeRole::Surface);
+        right_ = wide(column({}));
+        right_->setPadding(space::m);
+        auto across = std::make_shared<FlexRow>(Widgets{left, right_});
+        across->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        shown_ = {};
+        open_.clear();
+        drawn_room_.clear();
+        set(wide(across));
+        drawRight();
+    }
+    void begin() {
+        const uint64_t view = ++view_;
+        engine_.start(*kept_,
+                      [](std::shared_ptr<std::atomic<bool>> stop) -> chat::Transport {
+                          return [stop](const chat::Server& s, const chat::matrix::Request& r, const std::string& token) { return chat::send(s, r, token, *stop); };
+                      },
+                      [this, view](chat::Shown shown) { XApplication::post([this, view, shown = std::move(shown)] { if (view == view_) took(shown); }); });
+    }
+    void signOut(const std::string& why) {
+        ++view_;
+        // (The server is told on a connection of its own: the account's are being given up.)
+        if (why.empty() && kept_)
+            fbx::aside([kept = *kept_] {
+                const std::atomic<bool> never{false};
+                (void)chat::send(kept.server, chat::matrix::ask::logout(), kept.session.token, never);
+            });
+        engine_.stop();
+        (void)chat::storeRemove("account");
+        kept_.reset();
+        showSignIn(why);
+    }
+
+    void took(const chat::Shown& shown) {
+        shown_ = shown;
+        if (shown.state == chat::Shown::SignedOut) { signOut(tr("The server signed this computer out. Sign in again.")); return; }
+        status_->setText(shown.state == chat::Shown::Live ? "" : shown.state == chat::Shown::Connecting ? tr("Connecting…")
+                         : shown.state == chat::Shown::Refused ? (shown.detail.empty() ? tr("The desktop didn't allow Chat to reach that server.") : shown.detail)
+                         : shown.detail.empty() ? tr("Not connected. Trying again…") : trf("Not connected: {0} Trying again…", {shown.detail}));
+        drawRooms();
+        drawRight();
+        XApplication::requestFrame();
+    }
+    [[nodiscard]] const chat::matrix::Room* room() const {
+        if (!shown_.rooms) return nullptr;
+        const auto it = shown_.rooms->rooms.find(open_);
+        return it == shown_.rooms->rooms.end() ? nullptr : &it->second;
+    }
+    std::string titleOf(const chat::matrix::Room& r) const {
+        const std::string t = r.title(kept_->session.user_id);
+        return t.empty() ? tr("Empty room") : t;
+    }
+    // A message in a line, for under a room's name.
+    std::string line(const chat::matrix::Room& r, const chat::matrix::Message& m) const {
+        using M = chat::matrix::Message;
+        if (m.removed) return tr("Message removed");
+        switch (m.kind) {
+            case M::Encrypted: return tr("Encrypted message");
+            case M::Picture: return trf("Picture: {0}", {m.text});
+            case M::File: return trf("File: {0}", {m.text});
+            case M::Change:
+                return m.what == M::Joined ? trf("{0} joined", {r.person(m.about)}) : m.what == M::Left ? trf("{0} left", {r.person(m.about)})
+                     : m.what == M::Invited ? trf("{0} was invited", {r.person(m.about)}) : trf("The room is now called {0}", {m.about});
+            default: return m.text;
+        }
+    }
+    void drawRooms() {
+        rooms_col_->clearChildren();
+        if (!shown_.rooms || shown_.rooms->rooms.empty()) {
+            if (shown_.state == chat::Shown::Live) rooms_col_->addChild(words(tr("No rooms yet. Rooms you join or are invited to show here."), ThemeRole::TextSecondary));
+            return;
+        }
+        for (const chat::matrix::Room* r : shown_.rooms->listed()) {
+            const bool here = r->id == open_;
+            auto name = wide(label(titleOf(*r), TextRole::Body, ThemeRole::Text));
+            name->setFontWeight(r->unread > 0 || r->is_invite ? 700 : 400);
+            Widgets top{name};
+            if (r->unread > 0) top.push_back(label(std::to_string(r->unread), TextRole::Caption, ThemeRole::AccentText));
+            std::string under = r->is_invite ? tr("Invitation") : r->messages.empty() ? "" : line(*r, r->messages.back());
+            if (const size_t nl = under.find('\n'); nl != std::string::npos) under.resize(nl);
+            auto b = std::make_shared<ButtonWidget>(column({row(std::move(top)), label(under, TextRole::Caption, ThemeRole::TextSecondary)}, space::xs),
+                                                    [this, id = r->id] { open_ = id; drawRooms(); drawRight(); XApplication::requestFrame(); });
+            b->setKey(r->id);
+            b->setChosen(here);
+            if (here) b->setBackgroundColor(ThemeRole::AccentSubtle); else b->setBackgroundColor(kTransparent);
+            b->setBorderRadius(radius::control);
+            b->setPadding(space::s);
+            b->setAccessibilityLabel(r->unread > 0 ? trf("{0}, {1} unread", {titleOf(*r), std::to_string(r->unread)}) : titleOf(*r));
+            rooms_col_->addChild(b);
+        }
+    }
+
+    // ── The open room ───────────────────────────────────────────────────────────────────
+    void drawRight() {
+        const chat::matrix::Room* r = room();
+        if (!r) {
+            drawn_room_.clear();
+            messages_.reset();
+            right_->clearChildren();
+            right_->addChild(words(tr("Choose a room to read and write in it."), ThemeRole::TextSecondary));
+            return;
+        }
+        if (r->is_invite) {
+            drawn_room_.clear();
+            messages_.reset();
+            right_->clearChildren();
+            right_->addChild(column({label(titleOf(*r), TextRole::Title, ThemeRole::Text), words(tr("You're invited to this room.")),
+                                     row({button(tr("Join room"), ThemeRole::AccentFill, [this, id = r->id] { engine_.ask(chat::matrix::ask::join(id)); }),
+                                          button(tr("Decline"), ThemeRole::SurfaceRaised, [this, id = r->id] { engine_.ask(chat::matrix::ask::leave(id)); open_.clear(); drawRight(); XApplication::requestFrame(); })})},
+                                    space::m));
+            return;
+        }
+        const bool other_room = drawn_room_ != r->id;
+        const bool at_end = other_room || !messages_ || messages_->below() < 48.0f;
+        if (other_room) {
+            // The room's frame: its name, the messages, the line to write in.
+            messages_col_ = column({}, space::m);
+            messages_ = wide(std::make_shared<ScrollViewWidget>(messages_col_));
+            write_ = field("Chat message", "Write a message", false);
+            write_->setFlexGrow(1.0f);
+            write_->setAutofocus(true);
+            write_->setOnSubmit([this](const std::string&) { sendWritten(); });
+            auto head = column({label(titleOf(*r), TextRole::Subtitle, ThemeRole::Text)}, space::xs);
+            if (r->encrypted) head->addChild(words(tr("This room is encrypted. Chat can't read or write encrypted messages yet."), ThemeRole::TextSecondary));
+            right_->clearChildren();
+            right_->setGap(space::m);
+            right_->addChild(head);
+            right_->addChild(messages_);
+            if (!r->encrypted) right_->addChild(row({write_, button(tr("Send"), ThemeRole::AccentFill, [this] { sendWritten(); })}));
+            drawn_room_ = r->id;
+        }
+        messages_col_->clearChildren();
+        last_row_.reset();
+        if (!r->earlier.empty()) messages_col_->addChild(row({button(tr("Earlier messages"), ThemeRole::SurfaceRaised, [this, id = r->id] { engine_.earlier(id); })}));
+        using M = chat::matrix::Message;
+        for (const M& m : r->messages) {
+            std::shared_ptr<Widget> w;
+            if (m.kind == M::Change) w = label(line(*r, m), TextRole::Caption, ThemeRole::TextSecondary);
+            else {
+                const bool quiet = m.removed || m.kind == M::Encrypted || m.kind == M::Other;
+                std::string text = m.removed ? tr("Message removed") : m.kind == M::Encrypted ? tr("Encrypted message: it can't be read here yet.") : m.kind == M::Other ? tr("A kind of message Chat can't show yet.")
+                                 : m.kind == M::Emote ? "* " + r->person(m.from) + " " + m.text : line(*r, m);
+                if (m.edited && !m.removed) text += " " + tr("(edited)");
+                auto who = label(r->person(m.from), TextRole::Caption, m.from == kept_->session.user_id ? ThemeRole::AccentText : ThemeRole::TextSecondary);
+                who->setFontWeight(700);
+                Widgets top{who, label(clock(m.when_ms), TextRole::Caption, ThemeRole::TextSecondary)};
+                if (m.failed) top.push_back(label(tr("Not sent"), TextRole::Caption, ThemeRole::Danger));
+                else if (m.id.empty()) top.push_back(label(tr("Sending…"), TextRole::Caption, ThemeRole::TextSecondary));
+                w = column({row(std::move(top)), words(text, quiet ? ThemeRole::TextSecondary : ThemeRole::Text)}, space::xs);
+            }
+            w->setKey(m.id.empty() ? "txn:" + m.txn : m.id);
+            messages_col_->addChild(w);
+            last_row_ = w;
+        }
+        if (r->messages.empty()) messages_col_->addChild(words(tr("No messages yet."), ThemeRole::TextSecondary));
+        if (at_end) to_bottom_ = 2;
+        // Looked at: the server is told, and the count by the room's name goes.
+        if (r->unread > 0 || r->mentions > 0)
+            for (auto m = r->messages.rbegin(); m != r->messages.rend(); ++m) if (!m->id.empty()) { engine_.read(r->id, m->id); break; }
+    }
+    void sendWritten() {
+        if (!write_ || open_.empty()) return;
+        const std::string text = write_->text();
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) return;
+        write_->setText("");
+        to_bottom_ = 2;
+        engine_.send(open_, text);
+        write_->focus();
+    }
+    // (A row can be brought into view only once it has been laid out: a frame or two after it's added.)
+    void frame() {
+        if (to_bottom_ <= 0) return;
+        if (--to_bottom_ == 0 && last_row_) (void)XApplication::reveal(last_row_);
+        else XApplication::requestFrame();
+    }
+};
+
+}  // namespace
+
+int main() {
+    chat::prepareHttp();
+    ::tzset();
+    chat::openStore();
+    fbx::theAside().ready();
+    const char* sock = std::getenv("XBUS_SOCKET");
+    static App app;
+    return XApplication::Run(app.build(), sock && *sock ? sock : "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [](XBusClient&) { app.start(); });
+}

@@ -18,7 +18,7 @@ struct Server {
 };
 // "https://matrix.example.org", "example.org:8448", "example.org" -> a server. Only https,
 // but for one on this computer (a server being tried out: http://localhost:8008). Nothing
-// if it isn't an address of a server.
+// if it isn't an address of a server, or is one the desktop wouldn't connect an app to.
 inline std::optional<Server> serverFrom(std::string_view typed) {
     while (!typed.empty() && (typed.front() == ' ' || typed.front() == '\t')) typed.remove_prefix(1);
     while (!typed.empty() && (typed.back() == ' ' || typed.back() == '\t' || typed.back() == '/')) typed.remove_suffix(1);
@@ -37,13 +37,16 @@ inline std::optional<Server> serverFrom(std::string_view typed) {
         s.port = port;
         typed = typed.substr(0, colon);
     }
-    if (typed.empty()) return std::nullopt;
-    for (const char c : typed) {
-        const auto u = static_cast<unsigned char>(c);
-        if (u <= ' ' || u == 0x7F || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' || c == '"' || c == '<' || c == '>') return std::nullopt;
+    if (typed.empty() || typed.size() > 63) return std::nullopt;
+    // (What the desktop agrees to connect an app to: a plain name or IPv4 address, at 443 or a port from 1024.)
+    for (const char ch : typed) {
+        const char c = ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) return std::nullopt;
+        s.host += c;
     }
-    s.host = std::string(typed);
-    if (!s.https && !(s.host == "localhost" || s.host == "127.0.0.1" || s.host == "[::1]")) return std::nullopt;
+    if (s.host.front() == '.' || s.host.front() == '-' || s.host.back() == '.' || s.host.back() == '-' || s.host.find("..") != std::string::npos) return std::nullopt;
+    if (s.port != 443 && s.port < 1024) return std::nullopt;
+    if (!s.https && s.host != "localhost" && s.host != "127.0.0.1") return std::nullopt;
     return s;
 }
 

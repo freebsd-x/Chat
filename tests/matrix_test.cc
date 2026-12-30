@@ -284,7 +284,9 @@ TEST(Account, ATypedServerIsAnAddressOrNothing) {
     EXPECT_EQ(s->text(), "https://matrix.example.org");
     EXPECT_EQ(chat::serverFrom("example.org:8448")->text(), "https://example.org:8448");
     EXPECT_EQ(chat::serverFrom("http://localhost:8008")->text(), "http://localhost:8008");
-    for (const char* bad : {"", "http://example.org", "https://", "example.org:0", "example.org:99999", "example.org:80a", "user@example.org", "example.org/path", "a b.org", "example.org?x", "https://x\\y"})
+    EXPECT_EQ(chat::serverFrom("Matrix.Example.ORG")->host, "matrix.example.org");
+    for (const char* bad : {"", "http://example.org", "https://", "example.org:0", "example.org:99999", "example.org:80a", "user@example.org", "example.org/path", "a b.org", "example.org?x", "https://x\\y",
+                            "example.org:80", "http://localhost", "[::1]:8008", "한글.kr", ".example.org", "example..org", "-x.org"})
         EXPECT_FALSE(chat::serverFrom(bad)) << bad;
 }
 
