@@ -617,7 +617,13 @@ private:
     void attach() {
         auto* bus = XApplication::getBus();
         if (!bus || open_.empty()) return;
-        XFileDialog::pickToOpen(*bus, tr("Attach File"), "", [this, room = open_, view = view_](XFileDialog::Picked p) {
+        // (Several at once if the person marks several: each goes as a message of its own, in the order picked.)
+        XFileDialog::pickSeveral(*bus, tr("Attach Files"), "", "", [this, room = open_, view = view_](std::vector<XFileDialog::Picked> picked) {
+            for (auto& p : picked) attachOne(std::move(p), room, view);
+        });
+    }
+    void attachOne(XFileDialog::Picked p, const std::string& room, uint64_t view) {
+        {
             if (p.cancelled) return;
             auto bytes = std::make_shared<std::string>();
             if (!p.fd || !readAll(p.fd.get(), *bytes, kMostFile)) { Toast::show(p.error.empty() ? tr("That file couldn't be attached: it may be over 25 MB") : p.error, 6000); return; }
@@ -635,7 +641,7 @@ private:
                     engine_.sendFile(room, name, type, std::move(*bytes), static_cast<int>(whole_w), static_cast<int>(whole_h));
                 });
             });
-        });
+        }
     }
     void sendWritten() {
         if (!write_ || open_.empty()) return;
