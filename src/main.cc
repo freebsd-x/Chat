@@ -181,6 +181,10 @@ private:
     // The open room's pictures, by their address: fetched and made into pixels once.
     struct Picture { bool ready = false, failed = false; std::shared_ptr<const std::vector<uint8_t>> rgba; uint32_t w = 0, h = 0; };
     std::map<std::string, Picture> pictures_;
+    // What was being written in each room and not sent: there again when the room is come back to, and at
+    // the next start (kept in Chat's folder as the app ends, as the account is; gone with signing out).
+    std::map<std::string, std::string> drafts_;
+    std::string written_room_;                          // the room write_ is for
     // A picture seen large, in the room's place: which message's (its address; "": none), and the picture once it's here.
     chat::matrix::Message large_of_;
     Picture large_;
@@ -290,6 +294,7 @@ private:
         drawRight();
     }
     void begin() {
+        readDrafts();
         const uint64_t view = ++view_;
         engine_.start(*kept_,
                       [](std::shared_ptr<std::atomic<bool>> stop) -> chat::Transport {
@@ -321,6 +326,10 @@ private:
         (void)chat::storeRemove("account");
         // (The device is signed out: its keys open nothing that comes after, and the next sign-in is another device.)
         (void)chat::storeRemove("keys");
+        (void)chat::storeRemove("drafts");
+        drafts_.clear();
+        written_room_.clear();
+        write_.reset();
         closeLarge();
         kept_.reset();
         showSignIn(why);
@@ -437,6 +446,33 @@ private:
     // ── The open room ───────────────────────────────────────────────────────────────────
     // Beginning a talk: who with, or which room, is typed where the room would be.
     // A picture seen large: fetched whole (among the messages it's a small one), as large as the room's place lets it be.
+    // What's in the line to write in is noted for its room (nothing: the room has none any more).
+    void keepDraft() {
+        if (!write_ || written_room_.empty()) return;
+        const std::string text = write_->text();
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) drafts_.erase(written_room_);
+        else if (text.size() <= kMostDraft) drafts_[written_room_] = text;
+    }
+    static constexpr size_t kMostDraft = 64 * 1024, kMostDrafts = 200;
+    void readDrafts() {
+        drafts_.clear();
+        std::string file;
+        chat::json::Value j;
+        if (!chat::storeRead("drafts", file) || !chat::json::read(file, j) || !j.isObject()) return;
+        for (const auto& [room, text] : j.members)
+            if (drafts_.size() < kMostDrafts && !text.str().empty() && text.str().size() <= kMostDraft) drafts_[room] = text.str();
+    }
+public:
+    // The app is ending: what's half written is kept for the next start.
+    void ending() {
+        if (!kept_) return;
+        keepDraft();
+        if (drafts_.empty()) { (void)chat::storeRemove("drafts"); return; }
+        chat::json::Value j = chat::json::Value::object();
+        for (const auto& [room, text] : drafts_) j.set(room, chat::json::Value::of(text));
+        (void)chat::storeWrite("drafts", chat::json::text(j));
+    }
+private:
     void seeLarge(const chat::matrix::Message& of) {
         large_of_ = of;
         large_ = {};
@@ -555,7 +591,10 @@ private:
             // The room's frame: its name, the messages, the line to write in.
             messages_col_ = column({}, space::m);
             messages_ = wide(std::make_shared<ScrollViewWidget>(messages_col_));
+            keepDraft();
             write_ = field("Chat message", "Write a message", false);
+            written_room_ = r->id;
+            if (const auto draft = drafts_.find(r->id); draft != drafts_.end()) write_->setText(draft->second);
             write_->setFlexGrow(1.0f);
             write_->setAutofocus(true);
             write_->setOnSubmit([this](const std::string&) { sendWritten(); });
@@ -728,5 +767,6 @@ int main(int argc, char** argv) {
     fbx::theAside().ready();
     const char* sock = std::getenv("XBUS_SOCKET");
     static App app;
+    XApplication::setOnEnding([] { app.ending(); });
     return XApplication::Run(app.build(), sock && *sock ? sock : "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [open](XBusClient&) { app.start(open); });
 }
