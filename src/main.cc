@@ -316,6 +316,7 @@ private:
     }
     void signOut(const std::string& why) {
         ++view_;
+        XApplication::setBadge(0);
         // (The server is told on a connection of its own: the account's are being given up.)
         if (why.empty() && kept_)
             fbx::aside([kept = *kept_] {
@@ -419,6 +420,11 @@ private:
     }
     void drawRooms() {
         rooms_col_->clearChildren();
+        // On Chat's icon in the taskbar: the messages not read yet, and the invitations.
+        int64_t waiting = 0;
+        if (shown_.rooms)
+            for (const auto& [id, r] : shown_.rooms->rooms) waiting += r.is_invite ? 1 : std::clamp<int64_t>(r.unread, 0, 999);
+        XApplication::setBadge(static_cast<uint32_t>(std::min<int64_t>(waiting, 999)));
         if (!shown_.rooms || shown_.rooms->rooms.empty()) {
             if (shown_.state == chat::Shown::Live) rooms_col_->addChild(words(tr("No rooms yet. Rooms you join or are invited to show here."), ThemeRole::TextSecondary));
             return;
